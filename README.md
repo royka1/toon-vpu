@@ -40,7 +40,7 @@ hardware. See [Display / rendering paths](#display--rendering-paths).
 |------|------------|
 | `kernel/`     | The modified VPU driver and its ioctl header — drop into `drivers/mxc/vpu/` and `arch/arm/plat-mxc/include/mach/` of a 2.6.36 i.MX27 kernel. |
 | `lib/`        | Freescale `imx-lib/vpu` patched to talk to this driver (kernel-side register ioctls, no MX27 detection assumption, etc.). Builds `libvpu.a`. |
-| `apps/`       | Two userspace players linked against `libvpu.a`. |
+| `apps/`       | Two userspace players linked against `libvpu.a`, and the H.264 Main → Baseline recoder (`h264_recode.c`, `h264_feed.c`). |
 | `scripts/`    | Run-on-the-Toon + run-on-the-sender helpers. |
 | `prebuilt/`   | **Ready-to-install binaries for the Toon's exact kernel** (`2.6.36-R10-h28`, ARM `armv5tejl`): `mxc_vpu.ko`, `libvpu.a`, `vpu_stream`, `vpu_dec_fb3`, and the Freescale VPU firmware (`firmware/vpu_fw_imx27_TO{1,2}.bin`), with `SHA256SUMS`. |
 | `reference/`  | Original Freescale 2.6.35 BSP eMMA PrP code we ported into the driver. |
@@ -112,7 +112,8 @@ cd lib && make PLATFORM=IMX27ADS CROSS_COMPILE=arm-linux-gnueabi-
 cd ../apps
 arm-linux-gnueabi-gcc -static --sysroot=/path/to/toon-sysroot \
     -I../lib -L../lib \
-    -o vpu_stream vpu_stream.c -lvpu -lpthread
+    -O2 -std=gnu99 -o vpu_stream vpu_stream.c h264_feed.c h264_recode.c \
+    -lvpu -lpthread
 ```
 
 The static link + Toon glibc 2.21 sysroot is needed because the Toon's
@@ -211,10 +212,52 @@ ring-mqtt + mosquitto on the same box as the script (all on `127.0.0.1`). The
 camera IDs in the config block are the ring-mqtt device IDs (the MAC-like strings
 in the MQTT topics).
 
+### 4. Or: straight from the camera, without a transcoder
+
+```sh
+vpu_stream --codec h264 --overlay --rect 0 0 800 480 --rtsp rtsp://user:pass@camera/stream
+```
+
+Under freetoon, set `video_mode=2`, `video_codec=1` and `video_rtsp=<URL>` in
+`toonui.cfg`; it then starts `vpu_stream` like this by itself.
+
+The VPU only decodes H.264 *Baseline* profile up to 720 pixels wide. For
+anything else `vpu_stream` recodes the stream on the CPU first (`--recode
+auto`, the default; `camera_h264_recode=0` in `toonui.cfg` or `--recode off`
+turns it off). Streams the VPU can take are left alone.
+
+- **Main profile up to 720 wide**: the CABAC entropy coding is replaced by
+  CAVLC. This is lossless.
+- **Main profile up to 1280×720**: each picture is also cut into three
+  overlapping strips of 480×720, which the VPU decodes one after another and
+  the PP scales into place. Measured on a Toon with a test clip
+  (still scene, one moving part, 0.86 Mbit/s): 15 fps, using about 45% of the
+  CPU while shown and 3% while hidden (`--warm`). The output must be
+  at least 640 pixels wide, or exactly 320.
+- When the Toon can't keep up it skips to the newest I picture, so the delay
+  stays below about one keyframe interval.
+
+Set the camera to:
+
+| Setting | Value |
+|---------|-------|
+| Profile | **Main** (for 1280×720), Main or Baseline (up to 720 wide) |
+| Frame rate | 15 fps at most for 1280×720; 10 fps leaves more CPU to the UI |
+| Bitrate | 1 Mbit/s or less; the CPU load goes with the bitrate |
+| Keyframe interval | 1–2 s |
+| B frames | none (they are left out) |
+| Reference frames | 1 |
+
+If the camera has a substream of at most 720 pixels wide, use that: it is far
+lighter. *Not* possible: High profile with its 8×8 transform, interlaced video,
+Baseline at 1280×720, H.265. `vpu_stream` says so in its log.
+
 ## Hardware notes
 
 - SoC: NXP/Freescale i.MX27 (ARM926EJ-S, ARMv5).
-- VPU: Chips&Media Codadx6, MPEG-4 Simple Profile + H.264 Baseline.
+- VPU: Chips&Media Codadx6, MPEG-4 Simple Profile + H.264 Baseline. H.264 is
+  limited to 45×N macroblocks (720 wide) and 1620 per picture by the on-chip
+  memory layout of the firmware, not by a check that could be patched out.
 - Real-world max on this board: ~720×480 @ ~30 fps MPEG-4 Simple Profile over TCP.
 - Display: 800×480, two LCDC planes — `fb0` = BG (the UI), `fb1` = FG. The PP
   DMAs converted pixels **straight into the chosen plane (zero-copy)**: 16bpp

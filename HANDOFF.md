@@ -997,6 +997,61 @@ Note when reading stats: toggling show after a hidden stretch flushes the
 accumulated hidden frames into the next windows (`pp 0 csc 0` with normal
 fps) — accounting artifact, not a render failure.
 
+## 2026-12-22 H.264 Main profile and 720p without a transcoder
+
+Works on a Toon: 1280×720 Main profile at 15 fps over TCP. Over RTSP it was only
+tried briefly: 14 fps, while still catching up.
+
+Installed on the Toon as `/root/vpu/vpu_stream` (the same file as in `prebuilt/`);
+the previous player is next to it as `vpu_stream.bak-20261222`. The usual MPEG-4
+stream over TCP still runs at 25 fps with it.
+
+**Why the firmware can't do it.** TO2's H.264 overlay has no CABAC at all. The
+size limits are not mere checks: per-column arrays in the 2K-word data memory
+have room for exactly 45 columns and sit back to back, and a hardware register
+packs width and height in 6 bits each. So 1280 wide can't be patched in.
+
+**What we do instead** (`apps/h264_recode.c`; API in the header):
+- CABAC → CAVLC, syntax element by syntax element. No pixel work; bit-exact.
+- Pictures wider than 45 MBs become K strips (1280×720: 3 × 480×720 at x = 0,
+  400, 800), all pictures of *one* Baseline stream. Predictors at the cuts are
+  worked out again; vectors that cross a cut point into the neighbouring
+  strip's previous picture (a different ref_idx); intra MBs in a strip's first
+  column become I_PCM with samples from the strip just decoded. That last one
+  is why strip k+1 can only be finished after strip k has been decoded.
+- Not exact, but small: deblocking near a cut, and Intra4x4 blocks in a strip's
+  last column that predict from the top right. Typically 43–51 dB.
+
+`apps/h264_feed.c` reads and recodes in two threads, so that the CPU works while
+the VPU does; `recode_session()` in `vpu_stream.c` runs the VPU and PP. Hidden
+(`--warm`) nothing is decoded: it only keeps the stream since the last I
+picture, which takes about 3% CPU.
+
+**Strips on the screen.** The PP ioctl can't start in the middle of a buffer
+(chroma addresses are derived from the luma address), so strips are painted
+right to left, each over the left margin of the one after it.
+
+**Measured on the Toon**, 720p at 15 fps and 0.86 Mbit/s (a made-up clip: still
+scene with one moving part; no real camera yet): recoding
+25–30 ms, VPU 27–29 ms for all three strips together, PP 25 ms per picture.
+Recoding overlaps the other two, so about 15.5 fps is the limit; at 20 fps in it
+skips to newer I pictures and stays about 0.45 s behind. Recoding costs 13 / 21 /
+35 ms at 0.2 / 0.45 / 1 Mbit/s and 64 ms with the whole picture panning. A strip
+read back from the VPU's frame buffer matched the original at 70 dB.
+
+**`indexFrameDecoded` is not what it says.** On this firmware (TO2, H.264)
+RET_DEC_PIC_CUR_IDX is the buffer the *next* picture will go to. The picture just
+decoded is `indexFrameDisplay`, given `reorderEnable = 0`. Checked by looking at
+which buffer changed after each decode.
+
+**End of a picture.** The next strip can't be sent before the current one has
+been decoded, so `recode_decode()` sends an access unit delimiter and 1K of
+filler data after each. The VPU completes the picture on that, without delay.
+
+Two fixes on the way, for RTP/RTSP in general: UDP sockets no longer have their
+receive buffer cut to 32K (an I picture of 30+ packets never got through), and
+NAL units may be 448K instead of 128K.
+
 ## How to spend my (Claude's) remaining time
 
 I have ~9% of weekly usage left. Highest leverage uses:

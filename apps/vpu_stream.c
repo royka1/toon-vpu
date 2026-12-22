@@ -32,6 +32,7 @@
 #include <pthread.h>
 #include "vpu_lib.h"
 #include "vpu_io.h"
+#include "h264_feed.h"
 
 #ifndef FIONREAD
 #include <sys/ioctl.h>
@@ -209,6 +210,10 @@ static int g_cpu_render = 0;
 static enum output_mode g_output_mode = OUTPUT_FB;
 static int g_prebuffer = 0;   /* --prebuffer KB: poll-wait when buffer below threshold */
 static int g_pp_deblock = 0;  /* --pp-deblock: enable PP post-deblocking filter */
+/* --recode: H.264 streams that the VPU can't take (Main profile, or larger than
+ * D1) are recoded on the CPU first. 0 = never, 1 = when needed, 2 = always. */
+static int g_recode = 1;
+static volatile int g_recoding = 0;	/* this session's stream is */
 
 struct render_state {
 	int prp_fd;
@@ -483,7 +488,7 @@ struct rtsp_source {
 };
 
 struct h264_rtp_state {
-	unsigned char fu[128 * 1024];
+	unsigned char fu[448 * 1024];	/* 720p I pictures can exceed 128K */
 	unsigned char au[512 * 1024];
 	int fu_len;
 	int fu_active;
@@ -1239,6 +1244,7 @@ static int rtp_au_append_bytes(struct h264_rtp_state *st,
 
 static int rtp_au_flush(struct h264_rtp_state *st, int out_fd, const char *tag)
 {
+	static const unsigned char aud[] = { 0, 0, 0, 1, 9, 0xf0 };
 	int rc = 0;
 
 	if (st->au_len > 0 && !st->au_bad) {
@@ -1256,6 +1262,11 @@ static int rtp_au_flush(struct h264_rtp_state *st, int out_fd, const char *tag)
 			 * units so the decoder can prime its sequence headers. */
 			rc = write_all(out_fd, st->au, st->au_len);
 		}
+		/* A NAL unit in a byte stream ends where the next one starts.
+		 * Mark the end now, so that this picture can be shown without
+		 * waiting for the next. */
+		if (g_recoding && rc >= 0)
+			rc = write_all(out_fd, aud, sizeof(aud));
 	}
 	rtp_au_reset(st);
 	return rc;
@@ -1479,6 +1490,11 @@ static int handle_rtp_h264(struct h264_rtp_state *st, int out_fd,
 			st->fu_active = 1;
 		}
 		if (!st->fu_active || st->fu_len + len - 2 > (int)sizeof(st->fu)) {
+			if (st->fu_active) {
+				printf("%s NAL unit over %dK; dropped\n", tag,
+				       (int)sizeof(st->fu) / 1024);
+				fflush(stdout);
+			}
 			st->fu_active = 0;
 			return 0;
 		}
@@ -1750,7 +1766,7 @@ static void *rtsp_thread_main(void *arg)
 			break;
 		if (h[0] != '$')
 			continue;
-		if (read(fd, h + 1, 3) != 3)
+		if (rtsp_read_full(fd, h + 1, 3) < 0)
 			break;
 		len = (h[2] << 8) | h[3];
 		if (len <= 0 || len > (int)sizeof(pkt))
@@ -1908,6 +1924,10 @@ static RetCode dec_close_guarded(DecHandle h)
 	return rc;
 }
 
+/* Stream data that recode_probe_stream() has already read */
+static unsigned char g_pre[64 * 1024];
+static int g_pre_len, g_pre_pos;
+
 static int feed(DecHandle h, int block)
 {
 	PhysicalAddress rd, wr; Uint32 space;
@@ -1919,6 +1939,14 @@ static int feed(DecHandle h, int block)
 	chunk = STREAM_BUF_SIZE - off;
 	if (chunk > (int)space) chunk = space;
 	if (chunk > FEED_CHUNK_SIZE) chunk = FEED_CHUNK_SIZE;
+	if (g_pre_pos < g_pre_len) {
+		n = g_pre_len - g_pre_pos;
+		if (n > chunk) n = chunk;
+		memcpy((void *)(bs.virt_uaddr + off), g_pre + g_pre_pos, n);
+		g_pre_pos += n;
+		vpu_DecUpdateBitstreamBuffer(h, n);
+		return n;
+	}
 	if (block) {
 		/* Never block forever: a source that stops sending but leaves the
 		 * TCP connection open would otherwise wedge here, so the decode
@@ -2107,6 +2135,8 @@ static int feed_skip_to_latest(DecHandle h)
 }
 
 #define CFG_PATH "/mnt/data/toonui.cfg"
+static int cfg_get_int(const char *name, int def, int lo, int hi);
+static void apply_pp_csc_config(int fd);
 
 static char *trim_ws(char *s)
 {
@@ -2191,6 +2221,8 @@ static void print_help(const char *argv0)
 	printf("  --rect X Y W H          Output rectangle on fb0 (default: centred 1:1)\n");
 	printf("  --warm                  Decode continuously, show only after SIGUSR1\n");
 	printf("  --prebuffer KB          Poll-wait for data when bitstream buffer below threshold\n");
+	printf("  --recode auto|off|on    Recode H.264 the VPU can't decode on the CPU: Main\n");
+	printf("                          profile, and up to 1280x720 (default auto)\n");
 	printf("  --pp-deblock            Enable PP post-deblocking filter (needs QP from decoder)\n");
 	printf("  --cpu-render            CPU YUV420->RGB565 path for comparison\n");
 	printf("  --dec-iram              Experimental: enable i.MX27 decoder IRAM registers\n");
@@ -2338,6 +2370,648 @@ static void apply_pp_csc_config(int fd)
 	fflush(stdout);
 }
 
+/* ---- H.264 the VPU can't decode as it is ----------------------------------
+ *
+ * The CodaDX6 has a Baseline decoder for pictures up to 720 wide and 1620
+ * macroblocks. h264_feed.c turns Main profile into Baseline and, for larger
+ * pictures, cuts each one into strips which the VPU decodes one after another.
+ * The PP then scales every strip to its place on the screen.
+ */
+
+/* Feed the parameter sets in Annex B data to `r`; true once a slice follows. */
+static int recode_scan(struct h264_recode *r, const unsigned char *p, int len,
+		       int *at, int final)
+{
+	static unsigned char out[4096];
+	int i, sc, next, type;
+
+	for (;;) {
+		if (*at < 0) {
+			for (i = 0; i + 3 < len && !start_code_len(p, i, len); i++)
+				;
+			if (i + 3 >= len)
+				return 0;
+			*at = i;
+		}
+		sc = start_code_len(p, *at, len);
+		for (next = *at + sc; next + 2 < len; next++)
+			if (start_code_len(p, next, len))
+				break;
+		type = *at + sc < len ? p[*at + sc] & 0x1f : 0;
+		if ((type == 1 || type == 5) && h264_recode_needed(r) >= 0)
+			return 1;
+		if (next + 2 >= len) {
+			if (!final)
+				return 0;
+			next = len;
+		}
+		if (type == 7 || type == 8)
+			h264_recode_nal(r, p + *at + sc, next - *at - sc,
+					out, sizeof(out));
+		if (next == len)
+			return 0;
+		*at = next;
+	}
+}
+
+/* Whether the stream on `sock` must be recoded. What has been read stays in
+ * g_pre, less anything before the first SPS, which no decoder can use. */
+static int recode_probe_stream(void)
+{
+	struct h264_recode *r = h264_recode_open();
+	long end = now_ms() + 19000;
+	int at = -1, rc = -1;
+
+	g_pre_len = g_pre_pos = 0;
+	if (!r)
+		return 0;
+	h264_recode_set_split(r, 1);
+	while (rc < 0 && now_ms() < end) {
+		struct pollfd pfd = { sock, POLLIN, 0 };
+		int n = 0, ready;
+
+		hb();
+		ready = poll(&pfd, 1, 100) > 0;
+		if (ready) {
+			n = recv(sock, g_pre + g_pre_len,
+				 sizeof(g_pre) - g_pre_len, 0);
+			if (n < 0 && errno != EAGAIN && errno != EINTR)
+				break;
+			if (n == 0)
+				break;
+			if (n > 0)
+				g_pre_len += n;
+		}
+		/* A pause means that the last NAL unit is complete. */
+		recode_scan(r, g_pre, g_pre_len, &at, !ready);
+		rc = h264_recode_needed(r);
+		if (rc < 0 && g_pre_len == (int)sizeof(g_pre)) {
+			int keep = at > 0 ? g_pre_len - at : 3;
+
+			memmove(g_pre, g_pre + g_pre_len - keep, keep);
+			g_pre_len = keep;
+			at = -1;
+		}
+	}
+	h264_recode_close(r);
+	return rc == 1;
+}
+
+/* The same for RTP: collects the parameter sets in `sets` (Annex B). */
+static int recode_probe_rtp(unsigned char *sets, int *sets_len, int max)
+{
+	static const unsigned char sc[] = { 0, 0, 0, 1 };
+	static unsigned char pkt[65536];
+	struct h264_recode *r = h264_recode_open();
+	long end = now_ms() + 60000;
+	int rc = -1, at = -1;
+
+	if (!r)
+		return 0;
+	h264_recode_set_split(r, 1);
+	if (*sets_len > 0) {
+		recode_scan(r, sets, *sets_len, &at, 1);
+		rc = h264_recode_needed(r);
+	}
+	while (rc < 0 && now_ms() < end) {
+		struct pollfd pfd = { sock, POLLIN, 0 };
+		int n, off;
+
+		hb();
+		if (poll(&pfd, 1, 300) <= 0)
+			continue;
+		n = recv(sock, pkt, sizeof(pkt), 0);
+		if (n < 14 || (pkt[0] >> 6) != 2)
+			continue;
+		off = 12 + (pkt[0] & 0x0f) * 4;
+		if ((pkt[0] & 0x10) && off + 4 <= n)
+			off += 4 + ((pkt[off + 2] << 8) | pkt[off + 3]) * 4;
+		if (off >= n)
+			continue;
+		{
+			int type = pkt[off] & 0x1f, p = off, len = n - off;
+			int agg = type == 24;
+
+			if (agg)
+				p++;
+			while (p < n) {
+				if (agg) {
+					if (p + 2 > n)
+						break;
+					len = (pkt[p] << 8) | pkt[p + 1];
+					p += 2;
+					if (len <= 0 || p + len > n)
+						break;
+				}
+				type = pkt[p] & 0x1f;
+				if ((type == 7 || type == 8) &&
+				    *sets_len + 4 + len <= max) {
+					if (type == 7)
+						*sets_len = 0;
+					memcpy(sets + *sets_len, sc, 4);
+					memcpy(sets + *sets_len + 4, pkt + p, len);
+					at = *sets_len;
+					*sets_len += 4 + len;
+					recode_scan(r, sets, *sets_len, &at, 1);
+				}
+				p += len;
+				if (!agg)
+					break;
+			}
+		}
+		rc = h264_recode_needed(r);
+	}
+	h264_recode_close(r);
+	return rc == 1;
+}
+
+struct rtp_pipe {
+	int udp, out, sprop;
+	unsigned char sets[512];
+	int sets_len;
+};
+
+/* Turns RTP into the byte stream h264_feed.c reads. */
+static void *rtp_pipe_main(void *arg)
+{
+	static struct h264_rtp_state st;
+	static unsigned char pkt[65536];
+	struct rtp_pipe *p = arg;
+
+	if (p->sets_len > 0 && write_all(p->out, p->sets, p->sets_len) < 0)
+		goto out;
+	for (;;) {
+		int n = recv(p->udp, pkt, sizeof(pkt), 0);
+
+		if (n < 0 && errno != EINTR && errno != EAGAIN)
+			break;
+		if (n <= 0)
+			continue;
+		if (handle_rtp_h264(&st, p->out, pkt, n, p->sets,
+				    p->sprop ? p->sets_len : 0, 0, "udp") < 0)
+			break;
+	}
+out:
+	close(p->out);
+	return NULL;
+}
+
+/* Where a strip goes. The PP can only start at the left edge of a buffer, so
+ * strips are painted right to left, each covering the left margin of the one
+ * after it. */
+struct strip_place {
+	int src_w, x, w;
+};
+
+static int gcd(int a, int b)
+{
+	while (b) {
+		int t = a % b;
+
+		a = b;
+		b = t;
+	}
+	return a;
+}
+
+/* Coefficients the PP needs to scale `in` to `out`; 0 if it can't. */
+static int pp_coeffs(int in, int out)
+{
+	int g = gcd(in, out), n = in / g, d = out / g;
+
+	if (d > 4 * n || (n > 2 * d && n != 4 * d))
+		return 0;
+	return d;
+}
+
+/* The largest size within *w x *h at which every strip lands on whole pixels
+ * (even ones: the PP wants its output 32-bit aligned). */
+static int place_strips(const struct h264_feed_format *f, int *w, int *h,
+			struct strip_place *o)
+{
+	int W = f->width & ~7, H = f->height & ~7, cv = 0, ow, oh, k;
+
+	for (oh = *h & ~1; oh >= 8; oh -= 2) {
+		cv = pp_coeffs(H, oh);
+		if (cv > 0 && cv <= 20)
+			break;
+	}
+	if (oh < 8)
+		return -1;
+	for (ow = *w & ~1; ow >= 8; ow -= 2) {
+		int ch = pp_coeffs(W, ow);
+
+		if (ch <= 0 || (ch + cv > 40 && (ch > 40 || W * oh != H * ow)))
+			continue;
+		for (k = 0; k < f->strips; k++) {
+			const struct h264_recode_geometry *g = &f->strip[k];
+			int x = f->strips > 1 ? g->x : 0;
+			int most = f->strips > 1 ? g->w : W, need;
+
+			need = k < f->strips - 1 ? g->show_x + g->show_w - x :
+						  W - x;
+			if (most > W - x)
+				most = W - x;
+			if (x * ow % W || (x * ow / W & 1))
+				break;
+			for (; need <= most; need += 8)
+				if (need * ow % W == 0 && !(need * ow / W & 1))
+					break;
+			if (need > most)
+				break;
+			o[k].src_w = need;
+			o[k].x = x * ow / W;
+			o[k].w = need * ow / W;
+		}
+		if (k == f->strips) {
+			*w = ow;
+			*h = oh;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+/* Decode one picture. Returns its frame buffer, to be released after use with
+ * vpu_DecClrDispFlag(), or negative if there is none. */
+static int recode_decode(DecHandle h, const unsigned char *p, int len,
+			 long *err_mbs)
+{
+	static unsigned char pad[1024];
+	DecParam dp;
+	DecOutputInfo oi;
+	int i;
+
+	/* The next strip can't be recoded before this one has been decoded, so
+	 * there is nothing yet to follow it. The decoder however reads ahead,
+	 * and only sees the end of a picture by what comes next. */
+	if (!pad[3]) {
+		static const unsigned char aud_filler[] = {
+			0, 0, 0, 1, 9, 0xf0, 0, 0, 0, 1, 12
+		};
+
+		memset(pad, 0xff, sizeof(pad));
+		memcpy(pad, aud_filler, sizeof(aud_filler));
+		pad[sizeof(pad) - 1] = 0x80;
+	}
+	if (bs_ring_write(h, p, len) != len ||
+	    bs_ring_write(h, pad, sizeof(pad)) != (int)sizeof(pad))
+		return -1;
+	memset(&dp, 0, sizeof(dp));
+	if (vpu_DecStartOneFrame(h, &dp) != RETCODE_SUCCESS)
+		return -1;
+	for (i = 0; vpu_IsBusy() && i < 25; ) {
+		hb();
+		if (vpu_WaitForInt(40) == 0)
+			continue;
+		i++;
+		if (i == 3 || i == 6) {
+			printf("recode: decoder still busy after %d ms; %s\n",
+			       i * 40, i == 3 ? "more padding" : "ending stream");
+			fflush(stdout);
+			if (i == 3)
+				bs_ring_write(h, pad, sizeof(pad));
+			else
+				vpu_DecUpdateBitstreamBuffer(h, 0);
+		}
+	}
+	memset(&oi, 0, sizeof(oi));
+	oi.indexFrameDisplay = -1;
+	if (vpu_DecGetOutputInfo(h, &oi) != RETCODE_SUCCESS)
+		return -1;
+	*err_mbs += oi.numOfErrMBs;
+	/* Without reordering, the picture to display is the one just decoded.
+	 * Don't use indexFrameDecoded: the CodaDX6 firmware returns the buffer
+	 * it is going to use for the next picture there. */
+	return oi.indexFrameDisplay;
+}
+
+struct recode_out {
+	struct render_state rs;		/* the screen; the rest is filled in */
+	int fb_w, fb_h;
+	int has_rect, x, y, w, h;
+};
+
+/* Play the stream on `sock` until it ends or something goes wrong. The caller
+ * then restarts the process, which cleans up after us. */
+static void recode_session(struct recode_out *out)
+{
+	static vpu_mem_desc fbmem[32];
+	static FrameBuffer fb[32];
+	static struct render_state rs[H264_RECODE_MAX_STRIPS];
+	struct strip_place place[H264_RECODE_MAX_STRIPS];
+	struct h264_feed_format fmt;
+	struct h264_feed *feed;
+	struct h264_feed_stats st, st0;
+	DecOpenParam op;
+	DecInitialInfo ii;
+	DecBufInfo binfo;
+	DecHandle h;
+	int pp_ok = 1, showing = 0, fbcount, need, stride, ah, ysize, csize;
+	int i, k, n, rc, w, ht, tries, failed = 0;
+	long t_window, last_pic, f_window = 0, err_mbs = 0;
+	long ms_vpu = 0, ms_pp = 0, ms_blit = 0, ms_strip = 0, pp_n = 0, prp_n = 0;
+
+	g_recoding = 1;
+	feed = h264_feed_start(sock, g_pre, g_pre_len);
+	if (!feed) {
+		fprintf(stderr, "recode: out of memory\n");
+		return;
+	}
+	for (i = 0; (rc = h264_feed_get_format(feed, &fmt, 300)) == 0; i++) {
+		hb();
+		if (h264_feed_idle_ms(feed) > SOCK_DATA_TIMEOUT_MS || i > 100)
+			break;
+	}
+	if (rc != H264_FEED_PICTURE) {
+		if (rc == H264_FEED_EUNSUP)
+			goto unsupported;
+		printf("recode: no usable stream; reconnecting\n");
+		return;
+	}
+	printf("recode: %dx%d H.264, decoded as %d picture%s of %dx%d\n",
+	       fmt.width, fmt.height, fmt.strips, fmt.strips > 1 ? "s" : "",
+	       fmt.coded_w, fmt.coded_h);
+
+	w = out->has_rect ? out->w : fmt.width;
+	ht = out->has_rect ? out->h : fmt.height;
+	if (out->has_rect) {
+		if (w > out->fb_w - out->x) w = out->fb_w - out->x;
+		if (ht > out->fb_h - out->y) ht = out->fb_h - out->y;
+	} else {
+		if (w > out->fb_w) w = out->fb_w;
+		if (ht > out->fb_h) ht = out->fb_h;
+	}
+	n = w;
+	i = ht;
+	if (place_strips(&fmt, &w, &ht, place) < 0) {
+		printf("recode: can't scale %dx%d to %dx%d (the PP goes down to "
+		       "1/2, or exactly 1/4)\n", fmt.width, fmt.height, n, i);
+		sleep(5);
+		return;
+	}
+	if (out->has_rect) {
+		out->x += (n - w) / 2;
+		out->y += (i - ht) / 2;
+	} else {
+		out->x = (out->fb_w - w) / 2;
+		out->y = (out->fb_h - ht) / 2;
+	}
+	out->x &= ~1;
+
+	/* open the decoder */
+	if (!ps.phy_addr) {
+		ps.size = 512 * 1024;
+		if (IOGetPhyMem(&ps)) { fprintf(stderr, "ps alloc\n"); return; }
+	}
+	if (!slice.phy_addr) {
+		slice.size = 512 * 1024;
+		if (IOGetPhyMem(&slice)) { fprintf(stderr, "slice alloc\n"); return; }
+	}
+	memset(&op, 0, sizeof(op));
+	op.bitstreamFormat = STD_AVC;
+	op.bitstreamBuffer = bs.phy_addr;
+	op.bitstreamBufferSize = bs.size;
+	op.psSaveBuffer = ps.phy_addr;
+	op.psSaveBufferSize = ps.size;
+	op.reorderEnable = 0;		/* B pictures have been left out */
+	if (vpu_DecOpen(&h, &op) != RETCODE_SUCCESS) {
+		printf("recode: vpu_DecOpen failed\n");
+		return;
+	}
+	bs_ring_write(h, fmt.headers, fmt.headers_len);
+	for (tries = 0, rc = RETCODE_FAILURE; tries < 4 && rc != RETCODE_SUCCESS;
+	     tries++) {
+		static unsigned char zeros[1024];
+
+		hb();
+		bs_ring_write(h, zeros, sizeof(zeros));
+		memset(&ii, 0, sizeof(ii));
+		vpu_DecSetEscSeqInit(h, 1);
+		rc = dec_get_initial_info_guarded(h, &ii);
+		vpu_DecSetEscSeqInit(h, 0);
+	}
+	if (rc != RETCODE_SUCCESS || (int)ii.picWidth < fmt.coded_w ||
+	    (int)ii.picHeight < fmt.coded_h - 15) {
+		printf("recode: decoder refuses the stream (rc=%d, %dx%d)\n", rc,
+		       ii.picWidth, ii.picHeight);
+		dec_close_guarded(h);
+		return;
+	}
+
+	stride = ALIGN16(ii.picWidth);
+	ah = ALIGN16(ii.picHeight);
+	ysize = stride * ah;
+	csize = ysize / 4;
+	/* All strips of a picture are kept until it has been painted. */
+	need = ii.minFrameBufferCount + fmt.strips;
+	fbcount = need + (fmt.strips > 1 ? 1 :
+			  cfg_get_int("camera_fb_extra", 4, 0, 24));
+	if (fbcount > 32)
+		fbcount = 32;
+	for (i = 0; i < fbcount; i++) {
+		fbmem[i].size = ysize + 2 * csize +
+				ALIGN16(stride / 16) * ALIGN16(ah / 16) * 8;
+		if (IOGetPhyMem(&fbmem[i])) {
+			if (i >= need)
+				break;
+			fprintf(stderr, "recode: no memory for %d frame buffers\n",
+				need);
+			dec_close_guarded(h);
+			return;
+		}
+		if ((fmt.strips > 1 || g_cpu_render) &&
+		    IOGetVirtMem(&fbmem[i]) <= 0) {
+			fprintf(stderr, "recode: can't map a frame buffer\n");
+			dec_close_guarded(h);
+			return;
+		}
+		fb[i].strideY = stride;
+		fb[i].strideC = stride / 2;
+		fb[i].bufY = fbmem[i].phy_addr;
+		fb[i].bufCb = fb[i].bufY + ysize;
+		fb[i].bufCr = fb[i].bufCb + csize;
+		fb[i].bufMvCol = fb[i].bufCr + csize;
+	}
+	fbcount = i;
+	memset(&binfo, 0, sizeof(binfo));
+	binfo.avcSliceBufInfo.sliceSaveBuffer = slice.phy_addr;
+	binfo.avcSliceBufInfo.sliceSaveBufferSize = slice.size;
+	rc = vpu_DecRegisterFrameBuffer(h, fb, fbcount, stride, &binfo);
+	if (rc != RETCODE_SUCCESS) {
+		printf("recode: vpu_DecRegisterFrameBuffer failed (%d)\n", rc);
+		dec_close_guarded(h);
+		return;
+	}
+
+	/* bounce buffer, as in main() */
+	if (out->rs.fb_bpp == 32 || g_output_mode == OUTPUT_PP_DUMMY) {
+		out->rs.rgbmem->size = w * ht * 2;
+		out->rs.row_scratch = malloc(w * 4);
+		if (IOGetPhyMem(out->rs.rgbmem) || !out->rs.row_scratch ||
+		    (out->rs.fb_bpp == 32 && IOGetVirtMem(out->rs.rgbmem) <= 0)) {
+			fprintf(stderr, "recode: rgb buffer\n");
+			dec_close_guarded(h);
+			return;
+		}
+	}
+	for (k = 0; k < fmt.strips; k++) {
+		rs[k] = out->rs;
+		rs[k].fbmem = fbmem;
+		rs[k].src_w = place[k].src_w;
+		rs[k].src_h = fmt.height & ~7;
+		rs[k].aligned_h = ah;
+		rs[k].stride = stride;
+		rs[k].off_x = out->x + place[k].x;
+		rs[k].off_y = out->y;
+		rs[k].out_w = place[k].w;
+		rs[k].out_h = ht;
+		rs[k].blit_bytes = place[k].w * 2;
+		rs[k].pp_ok = &pp_ok;
+		rs[k].dummy_rgb = g_output_mode == OUTPUT_PP_DUMMY;
+		printf("recode: strip %d: %d px wide -> %d at x=%d\n", k,
+		       place[k].src_w, place[k].w, rs[k].off_x);
+	}
+	printf("recode: %dx%d at (%d,%d), %d frame buffers (decoder needs %d) of %dK\n",
+	       w, ht, out->x, out->y, fbcount, ii.minFrameBufferCount,
+	       fbmem[0].size / 1024);
+	if (g_overlay)
+		ov_keyfill(out->rs.fb_map, out->rs.fb_stride, out->fb_w, out->fb_h);
+	else if (g_output_mode == OUTPUT_FB && !out->has_rect)
+		memset(out->rs.fb_map, 0, out->rs.fb_stride * out->fb_h);
+	printf("streaming...\n");
+	fflush(stdout);
+
+	t_window = last_pic = now_ms();
+	h264_feed_get_stats(feed, &st0);
+	for (;;) {
+		int idx[H264_RECODE_MAX_STRIPS];
+		long t0, t1, t2;
+		int want = g_show || g_output_mode == OUTPUT_DECODE_ONLY;
+
+		hb();
+		if (want != showing) {
+			showing = want;
+			h264_feed_show(feed, showing);
+			if (!showing && g_overlay && ov_gw_on)
+				gw_set(0);
+			last_pic = now_ms();
+		}
+		if (g_reload_csc) {
+			g_reload_csc = 0;
+			apply_pp_csc_config(out->rs.prp_fd);
+		}
+		if (h264_feed_idle_ms(feed) > SOCK_DATA_TIMEOUT_MS) {
+			printf("recode: no data for %ld ms; reconnecting\n",
+			       h264_feed_idle_ms(feed));
+			break;
+		}
+		if (!showing)
+			last_pic = now_ms();
+		else if (now_ms() - last_pic > KEYFRAME_TIMEOUT_MS) {
+			printf("recode: no picture for %ld ms; reconnecting\n",
+			       now_ms() - last_pic);
+			break;
+		}
+		rc = h264_feed_get(feed, 50);
+		if (rc == H264_FEED_NONE)
+			continue;
+		if (rc == H264_FEED_EUNSUP)
+			goto unsupported;
+		if (rc < 0) {
+			printf("recode: %s\n", rc == H264_FEED_CHANGED ?
+			       "stream format changed" : "end of stream");
+			break;
+		}
+
+		for (k = 0; k < fmt.strips; k++)
+			idx[k] = -1;
+		for (k = 0, rc = 0; k < fmt.strips; k++) {
+			struct h264_recode_pic prev;
+			const unsigned char *data;
+
+			t0 = now_ms();
+			if (k) {
+				prev.y = (void *)fbmem[idx[k - 1]].virt_uaddr;
+				prev.cb = prev.y + ysize;
+				prev.cr = prev.cb + csize;
+				prev.stride = stride;
+				prev.cstride = stride / 2;
+			}
+			n = h264_feed_strip(feed, k, k ? &prev : NULL, &data);
+			t1 = now_ms();
+			ms_strip += t1 - t0;
+			rc = n <= 0 ? -1 : recode_decode(h, data, n, &err_mbs);
+			ms_vpu += now_ms() - t1;
+			if (rc < 0 || rc >= fbcount) {
+				rc = -1;
+				break;
+			}
+			idx[k] = rc;
+		}
+		h264_feed_put(feed);
+
+		if (rc < 0) {
+			printf("recode: picture not decoded (strip %d); waiting "
+			       "for the next I picture\n", k);
+			fflush(stdout);
+			h264_feed_resync(feed);
+			failed++;
+		} else {
+			failed = 0;
+			last_pic = now_ms();
+		}
+		if (rc >= 0 && g_output_mode != OUTPUT_DECODE_ONLY && g_show) {
+			for (k = fmt.strips - 1; k >= 0; k--)
+				if (render_frame(&rs[k], idx[k], 1, 0, 1, &ms_pp,
+						 &ms_blit, &pp_n, &prp_n))
+					failed++;
+			if (g_overlay && !ov_gw_on)
+				gw_set(1);
+		}
+		for (k = 0; k < fmt.strips; k++)
+			if (idx[k] >= 0)
+				vpu_DecClrDispFlag(h, idx[k]);
+		if (failed >= 5) {
+			printf("recode: too many failures; restarting\n");
+			break;
+		}
+
+		if (++f_window == 60) {
+			t2 = now_ms() - t_window;
+			h264_feed_get_stats(feed, &st);
+			printf("%.1f fps | per picture: recode %u+%ld ms vpu %ld ms "
+			       "pp %ld ms blit %ld ms | lag %u ms | skipped %u "
+			       "lost %u err MBs %ld | queue %uK\n",
+			       60000.0 / (t2 ? t2 : 1),
+			       (st.recode_ms - st0.recode_ms) / 60, ms_strip / 60,
+			       ms_vpu / 60, ms_pp / 60, ms_blit / 60,
+			       (st.lag_ms - st0.lag_ms) / 60,
+			       st.skipped - st0.skipped, st.lost - st0.lost,
+			       err_mbs, st.queued / 1024);
+			fflush(stdout);
+			st0 = st;
+			t_window = now_ms();
+			f_window = ms_vpu = ms_pp = ms_blit = ms_strip = err_mbs = 0;
+		}
+	}
+	if (g_overlay)
+		gw_set(0);
+	fflush(stdout);
+	dec_close_guarded(h);
+	return;
+
+unsupported:
+	printf("recode: can't play this stream: %s\n", h264_feed_error(feed));
+	fflush(stdout);
+	if (g_overlay)
+		gw_set(0);
+	for (i = 0; i < 10; i++) {	/* no need to try again at once */
+		hb();
+		sleep(1);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	/* Install signal handlers FIRST. The parent (camera.c) may send
@@ -2362,7 +3036,7 @@ int main(int argc, char **argv)
 	}
 
 	int port = 5000;
-	int codec_from_arg = 0;
+	int codec_from_arg = 0, recode_from_arg = 0;
 	char *rtsp_source_url = NULL;
 	int rtp_listen_port = 0;
 	int dec_iram_arg = -1;
@@ -2417,6 +3091,19 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[ai], "--prebuffer") && ai + 1 < argc) {
 				g_prebuffer = atoi(argv[ai + 1]) * 1024;
 				ai++;
+			} else if (!strcmp(argv[ai], "--recode") && ai + 1 < argc) {
+				ai++;
+				recode_from_arg = 1;
+				if (!strcmp(argv[ai], "off"))
+					g_recode = 0;
+				else if (!strcmp(argv[ai], "auto"))
+					g_recode = 1;
+				else if (!strcmp(argv[ai], "on"))
+					g_recode = 2;
+				else {
+					fprintf(stderr, "--recode takes auto, off or on\n");
+					return 1;
+				}
 			} else if (!strcmp(argv[ai], "--pp-deblock")) {
 				g_pp_deblock = 1;
 			} else if (!strcmp(argv[ai], "--warm")) {
@@ -2445,6 +3132,8 @@ int main(int argc, char **argv)
 	}
 	if (!codec_from_arg)
 		load_codec_config();
+	if (!recode_from_arg)
+		g_recode = cfg_get_int("camera_h264_recode", 1, 0, 2);
 	if (!g_pp_deblock)
 		g_pp_deblock = cfg_get_int("camera_pp_deblock", 0, 0, 1);
 	if (dec_iram_arg < 0)
@@ -2622,6 +3311,8 @@ int main(int argc, char **argv)
 		int inited = 0, off_x, off_y, frames = 0;
 		long last_data_ms;
 		struct h264_rtp_state rtp_direct_state;
+		unsigned char rtp_sets[512];
+		int rtp_probed = 0;
 
 		memset(&rtp_direct_state, 0, sizeof(rtp_direct_state));
 		last_data_ms = now_ms();
@@ -2702,7 +3393,8 @@ int main(int argc, char **argv)
 		 * latency to a fraction of a second; feed_skip_to_latest mops up
 		 * the rest. */
 		int rcvbuf = 32 * 1024;
-		setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+		if (!rtp_listen_port)	/* UDP needs room for a whole I picture */
+			setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 		if (!rtsp_source_url && !rtp_listen_port) {
 			/* 5s recv timeout: if the raw TCP stream wedges (peer
 			 * silently dies, or sends partial-frame garbage forever),
@@ -2726,6 +3418,69 @@ int main(int argc, char **argv)
 		 * so keep the heartbeat fresh through prime and the decode loop. */
 		hb();
 		g_hb_active = 1;
+
+		if (g_codec == STD_AVC && g_recode && !g_rot) {
+			static struct rtp_pipe pipe_arg;
+			static struct recode_out ro;
+			int recode = g_recode == 2, sv[2];
+			pthread_t tid;
+
+			g_pre_len = g_pre_pos = 0;
+			if (rtp_listen_port) {
+				memcpy(pipe_arg.sets, rtp_spspps, rtp_spspps_len);
+				pipe_arg.sets_len = rtp_spspps_len;
+				pipe_arg.sprop = rtp_spspps_len > 0;
+				if (!recode)
+					recode = recode_probe_rtp(pipe_arg.sets,
+							&pipe_arg.sets_len,
+							sizeof(pipe_arg.sets));
+				rtp_probed = !recode && !pipe_arg.sprop ?
+					     pipe_arg.sets_len : 0;
+				memcpy(rtp_sets, pipe_arg.sets, rtp_probed);
+				if (recode && !socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
+					pipe_arg.udp = sock;
+					pipe_arg.out = sv[1];
+					g_recoding = 1;
+					pthread_create(&tid, NULL, rtp_pipe_main,
+						       &pipe_arg);
+					sock = sv[0];
+				}
+			} else if (!recode) {
+				recode = recode_probe_stream();
+			}
+			if (recode) {
+				ro.rs.prp_fd = prp_fd;
+				ro.rs.rgbmem = &rgbmem;
+				ro.rs.fb_bpp = fb_bpp;
+				ro.rs.fb_stride = fb_stride;
+				ro.rs.fb_phys = fb_phys;
+				ro.rs.fb_map = fb_map;
+				ro.rs.fb_r_off = fb_r_off;
+				ro.rs.fb_g_off = fb_g_off;
+				ro.rs.fb_b_off = fb_b_off;
+				ro.rs.fb_r_len = fb_r_len;
+				ro.rs.fb_g_len = fb_g_len;
+				ro.rs.fb_b_len = fb_b_len;
+				ro.fb_w = fb_w;
+				ro.fb_h = fb_h;
+				ro.has_rect = has_rect;
+				ro.x = rect_x; ro.y = rect_y;
+				ro.w = rect_w; ro.h = rect_h;
+				recode_session(&ro);
+				printf("h264 session ended; restarting process for clean VPU state\n");
+				fflush(stdout);
+				close(sock);
+				close(prp_fd);
+				vpu_UnInit();
+				munmap(fb_map, fb_stride * fb_h);
+				close(fb_fd);
+				close(lsock);
+				execv(argv[0], argv);
+				execv("/proc/self/exe", argv);
+				perror("execv");
+				return 1;
+			}
+		}
 
 		memset(&op, 0, sizeof(op));
 		op.bitstreamFormat = g_codec;
@@ -2758,6 +3513,8 @@ int main(int argc, char **argv)
 		 * up there would close the socket under it (ffmpeg "Broken pipe").
 		 * Only a real EOF/error closes + reconnects. */
 		int prime_tries = 0;
+		if (rtp_probed > 0)	/* read by recode_probe_rtp() */
+			rtp_direct_append(h, &rtp_direct_state, rtp_sets, rtp_probed);
 		while (!inited && prime_tries++ < (rtp_listen_port ? 512 : 64)) {
 			hb();
 			if (rtp_listen_port) {

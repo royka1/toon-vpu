@@ -230,20 +230,28 @@ turns it off). Streams the VPU can take are left alone.
   CAVLC. This is lossless.
 - **Main profile up to 1280×720**: each picture is also cut into three
   overlapping strips of 480×720, which the VPU decodes one after another and
-  the PP scales into place. Measured on a Toon with a test clip
-  (still scene, one moving part, 0.86 Mbit/s): 15 fps, using about 45% of the
-  CPU while shown and 3% while hidden (`--warm`). The output must be
-  at least 640 pixels wide, or exactly 320.
+  the PP scales into place. The output must be at least 640 pixels wide, or
+  exactly 320.
 - When the Toon can't keep up it skips to the newest I picture, so the delay
   stays below about one keyframe interval.
+
+Measured on a Toon, 1280×720 Main profile at 15 fps, full screen:
+
+| Source | Bitrate | Shown | CPU |
+|--------|---------|-------|-----|
+| Ring doorbell through ring-mqtt, at night | 0.67 Mbit/s | 14.5 fps | 58% |
+| OpenIPC camera, at night | 1.09 Mbit/s | 13 fps | 80% |
+| Test clip: still scene, one moving part | 0.86 Mbit/s | 15 fps | 45% |
+
+With `--warm`, the test clip took 3% while hidden.
 
 Set the camera to:
 
 | Setting | Value |
 |---------|-------|
 | Profile | **Main** (for 1280×720), Main or Baseline (up to 720 wide) |
-| Frame rate | 15 fps at most for 1280×720; 10 fps leaves more CPU to the UI |
-| Bitrate | 1 Mbit/s or less; the CPU load goes with the bitrate |
+| Frame rate | 15 fps at most for 1280×720; **10 fps** if it skips pictures or the UI gets slow |
+| Bitrate | 1 Mbit/s or less, better 700 kbit/s; the CPU load goes with the bitrate |
 | Keyframe interval | 1–2 s |
 | B frames | none (they are left out) |
 | Reference frames | 1 |
@@ -251,6 +259,34 @@ Set the camera to:
 If the camera has a substream of at most 720 pixels wide, use that: it is far
 lighter. *Not* possible: High profile with its 8×8 transform, interlaced video,
 Baseline at 1280×720, H.265. `vpu_stream` says so in its log.
+
+**Ring doorbells.** Ring has no RTSP of its own, so this needs
+[ring-mqtt](https://github.com/tsightler/ring-mqtt) on some always-on computer
+in the same network. It only passes the video on, without transcoding:
+
+```sh
+vpu_stream --codec h264 --overlay --rect 0 0 800 480 --rtsp rtsp://<ring-mqtt host>:8554/<camera id>_live
+```
+
+Not every model works. The doorbell tested sends 1280×720 Main profile, which is
+fine; another Ring camera sends 1920×1080 High profile, which isn't. To check
+yours: `ffprobe -rtsp_transport tcp rtsp://<ring-mqtt host>:8554/<camera id>_live`.
+
+**OpenIPC cameras** (Majestic). On the camera:
+
+```sh
+cli -s .video0.codec h264
+cli -s .video0.profile main
+cli -s .video0.size 1280x720
+cli -s .video0.fps 10
+cli -s .video0.bitrate 1024
+cli -s .video0.gopSize 1
+cli -s .isp.slowShutter disabled
+```
+
+Then reboot it; the address is `rtsp://user:pass@camera/stream=0`. Without the
+last setting the camera exposes longer in the dark: the one tested dropped to
+under 4 fps at night, with `fps` set to 15.
 
 ## Hardware notes
 

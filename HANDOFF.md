@@ -999,8 +999,8 @@ fps) — accounting artifact, not a render failure.
 
 ## 2026-12-22 H.264 Main profile and 720p without a transcoder
 
-Works on a Toon: 1280×720 Main profile at 15 fps over TCP. Over RTSP it was only
-tried briefly: 14 fps, while still catching up.
+Works on a Toon: 1280×720 Main profile at 15 fps over TCP, and live over RTSP
+from two real cameras (see "Real cameras" below).
 
 Installed on the Toon as `/root/vpu/vpu_stream` (the same file as in `prebuilt/`);
 the previous player is next to it as `vpu_stream.bak-20261222`. The usual MPEG-4
@@ -1032,12 +1032,30 @@ picture, which takes about 3% CPU.
 right to left, each over the left margin of the one after it.
 
 **Measured on the Toon**, 720p at 15 fps and 0.86 Mbit/s (a made-up clip: still
-scene with one moving part; no real camera yet): recoding
-25–30 ms, VPU 27–29 ms for all three strips together, PP 25 ms per picture.
+scene with one moving part): recoding 25–30 ms, VPU 27–29 ms for all three strips together, PP 25 ms per picture.
 Recoding overlaps the other two, so about 15.5 fps is the limit; at 20 fps in it
 skips to newer I pictures and stays about 0.45 s behind. Recoding costs 13 / 21 /
 35 ms at 0.2 / 0.45 / 1 Mbit/s and 64 ms with the whole picture panning. A strip
 read back from the VPU's frame buffer matched the original at 70 dB.
+
+**Real cameras**, one minute each, live over RTSP, at night, 0 decoding errors:
+
+| | Ring doorbell (ring-mqtt) | OpenIPC camera |
+|---|---|---|
+| Sent | 720p Main, 15 fps, 0.67 Mbit/s | 720p Main, 15 fps, 1.09 Mbit/s |
+| Shown | 14.5 fps, 3% skipped | 13 fps, 1 in 7 skipped |
+| Recoding per picture | 32–36 ms | 51–57 ms |
+| VPU / PP per picture | 29–31 / 25–28 ms | 34–39 / 27–28 ms |
+| Lag | 0.08–0.14 s | 0.25–0.37 s |
+| CPU | 58% | 80% |
+
+Both send one reference frame and no B pictures. The OpenIPC camera sent under
+4 fps until `isp.slowShutter` was turned off: exposures were 165 ms in the dark.
+A second Ring camera sends 1080p High profile with the 8×8 transform, which can't
+be recoded. Not tested: daylight, other Ring models.
+
+`vpu: PP timed out; resetting` in dmesg after stopping the player is harmless:
+the driver prints it too when a signal interrupts the wait.
 
 **`indexFrameDecoded` is not what it says.** On this firmware (TO2, H.264)
 RET_DEC_PIC_CUR_IDX is the buffer the *next* picture will go to. The picture just

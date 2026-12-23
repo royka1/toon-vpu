@@ -1964,6 +1964,49 @@ static RetCode dec_close_guarded(DecHandle h)
 	return rc;
 }
 
+/* The sender is gone while the decoder still waits for the rest of a picture.
+ * Closing it now would hang: vpu_DecStartOneFrame() holds the lock, and the
+ * decoder never gets idle by itself. Tell it that this was the end. */
+static void dec_finish(DecHandle h)
+{
+	DecOutputInfo oi;
+	int i;
+
+	vpu_DecUpdateBitstreamBuffer(h, 0);
+	for (i = 0; vpu_IsBusy() && i < 25; i++)
+		vpu_WaitForInt(40);
+	if (vpu_IsBusy())
+		printf("decoder still busy %d ms after the end of the stream\n", i * 40);
+	vpu_DecGetOutputInfo(h, &oi);
+}
+
+/* H.264 needs a clean VPU for each stream, so start this program again. What
+ * has to survive that: a sender that is already waiting to be accepted, and
+ * whether toonui wants the video shown. */
+#define ENV_LSOCK "VPU_STREAM_LSOCK"
+#define ENV_SHOW  "VPU_STREAM_SHOW"
+
+static int restart_process(char **argv, int lsock)
+{
+	char num[12];
+	sigset_t set;
+
+	/* A show or hide that comes from now on waits for the new handlers. */
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	sigaddset(&set, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &set, NULL);
+	setenv(ENV_SHOW, g_show ? "1" : "0", 1);
+	if (lsock >= 0) {
+		snprintf(num, sizeof(num), "%d", lsock);
+		setenv(ENV_LSOCK, num, 1);
+	}
+	execv(argv[0], argv);
+	execv("/proc/self/exe", argv);
+	perror("execv");
+	return 1;
+}
+
 /* Stream data that recode_probe_stream() has already read */
 static unsigned char g_pre[64 * 1024];
 static int g_pre_len, g_pre_pos;
@@ -3247,12 +3290,18 @@ unsupported:
 
 int main(int argc, char **argv)
 {
+	sigset_t sigs;
+
 	/* Install signal handlers FIRST. The parent (camera.c) may send
 	 * SIGUSR1 immediately after fork+exec (post-respawn re-arm if the
 	 * user had the camera tile open when the prior child died); if
 	 * that signal arrives before we install the handler, the default
 	 * action is to terminate. on_sigusr1/2 are pure flag-setters --
 	 * harmless to install before we know whether --warm was passed. */
+	sigemptyset(&sigs);
+	sigaddset(&sigs, SIGUSR1);
+	sigaddset(&sigs, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &sigs, NULL);    /* until the options are read */
 	signal(SIGUSR1, on_sigusr1);
 	signal(SIGUSR2, on_sigusr2);
 	signal(SIGHUP, on_sighup);
@@ -3370,6 +3419,11 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+	if (getenv(ENV_SHOW)) {         /* from restart_process() */
+		g_show = atoi(getenv(ENV_SHOW));
+		unsetenv(ENV_SHOW);
+	}
+	sigprocmask(SIG_UNBLOCK, &sigs, NULL);
 	if (!codec_from_arg)
 		load_codec_config();
 	if (!recode_from_arg)
@@ -3429,7 +3483,10 @@ int main(int argc, char **argv)
 	setpriority(PRIO_PROCESS, 0, 10);
 
 	lsock = -1;
-	if (!rtsp_source_url && !rtp_listen_port) {
+	if (getenv(ENV_LSOCK)) {        /* from restart_process() */
+		lsock = atoi(getenv(ENV_LSOCK));
+		unsetenv(ENV_LSOCK);
+	} else if (!rtsp_source_url && !rtp_listen_port) {
 		lsock = socket(AF_INET, SOCK_STREAM, 0);
 		setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #ifdef SO_REUSEPORT
@@ -3745,11 +3802,7 @@ int main(int argc, char **argv)
 				vpu_UnInit();
 				munmap(fb_map, fb_stride * fb_h);
 				close(fb_fd);
-				close(lsock);
-				execv(argv[0], argv);
-				execv("/proc/self/exe", argv);
-				perror("execv");
-				return 1;
+				return restart_process(argv, lsock);
 			}
 		}
 
@@ -3818,11 +3871,7 @@ int main(int argc, char **argv)
 				vpu_UnInit();
 				munmap(fb_map, fb_stride * fb_h);
 				close(fb_fd);
-				close(lsock);
-				execv(argv[0], argv);
-				execv("/proc/self/exe", argv);
-				perror("execv");
-				return 1;
+				return restart_process(argv, lsock);
 			}
 			continue;
 		}
@@ -3909,11 +3958,7 @@ int main(int argc, char **argv)
 				vpu_UnInit();
 				munmap(fb_map, fb_stride * fb_h);
 				close(fb_fd);
-				close(lsock);
-				execv(argv[0], argv);
-				execv("/proc/self/exe", argv);
-				perror("execv");
-				return 1;
+				return restart_process(argv, lsock);
 			}
 			continue;
 		}
@@ -4239,8 +4284,10 @@ int main(int argc, char **argv)
 						else
 							fr = feed(h, 0);
 					}
-					if (fr == 0)
+					if (fr == 0) {
+						dec_finish(h);
 						goto disc;
+					}
 					if (fr > 0) last_data_ms = now_ms();
 				}
 				if (++i > 30) break;
@@ -4426,11 +4473,7 @@ int main(int argc, char **argv)
 			vpu_UnInit();
 			munmap(fb_map, fb_stride * fb_h);
 			close(fb_fd);
-			close(lsock);
-			execv(argv[0], argv);
-			execv("/proc/self/exe", argv);
-			perror("execv");
-			return 1;
+			return restart_process(argv, lsock);
 		}
 		/* NOTE: do NOT call IOSysSWReset here. The kernel reset halts
 		 * the BIT processor + clears registers; libvpu's in-process

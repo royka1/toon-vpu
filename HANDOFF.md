@@ -1132,6 +1132,24 @@ that touched the flash hung until a power cycle. 720p playback froze on its firs
 picture in the minutes before, with either firmware, and never after the restart.
 It happened once; that the VPU's bus load had a part in it is a guess.
 
+## 2026-12-23 What went wrong when one stream followed another (fixed in v1.6)
+
+Found while testing `scripts/ring-to-toon.py`, which switches between cameras.
+Three bugs in `vpu_stream` at the end of a stream:
+
+- **Away for ~13 s** after MPEG-4 and H.264 Baseline (streams the VPU decodes
+  directly). The sender was gone while the VPU still waited for the rest of a
+  picture. `vpu_DecClrDispFlag()` then waited for the lock that
+  `vpu_DecStartOneFrame()` holds, and `vpu_DecClose()` for a VPU that never got
+  idle, until the progress watchdog killed the process. `dec_finish()` now sets
+  the stream end flag and completes the picture first. Works on 2.2.2 and 2.2.5.
+- **A sender that connected during the restart was lost**: it was accepted by the
+  listening socket that was about to be closed. `restart_process()` now hands that
+  socket to the new process (`VPU_STREAM_LSOCK`).
+- **`--warm` forgot that it was shown** when it restarted itself after H.264.
+  toonui sends SIGUSR1 only once, so the next stream stayed invisible. The state
+  now goes along too (`VPU_STREAM_SHOW`), and signals wait during the restart.
+
 ## How to spend my (Claude's) remaining time
 
 I have ~9% of weekly usage left. Highest leverage uses:

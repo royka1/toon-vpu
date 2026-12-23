@@ -187,15 +187,16 @@ command above is for a quick test or a qt-gui Toon.
 
 ### 3. Send a camera (on any Linux machine with ffmpeg)
 
-All senders transcode to MPEG-4 SP 512×288 and target `rtp://<toon-ip>:5588`.
+All senders except the first transcode to MPEG-4 SP 512×288 and target `rtp://<toon-ip>:5588`.
 Pick the one that matches your setup:
 
 | Script | For |
 |--------|-----|
+| [`scripts/ring-to-toon.py`](scripts/ring-to-toon.py) | **Ring** doorbell/cameras, shown when somebody rings or moves, **without transcoding**. Asks its own questions, nothing to edit. See [Ring on the doorbell or motion](#ring-on-the-doorbell-or-motion). |
 | [`scripts/doorbell_mpeg4_sw.sh`](scripts/doorbell_mpeg4_sw.sh) | A plain **RTSP** camera → Toon, **pure software** ffmpeg. Edit `URL` + `TOON` at the top, run it. Auto-reconnects. |
-| [`scripts/orangepi-ring-doorbell.py`](scripts/orangepi-ring-doorbell.py) | **Ring** doorbell/cameras via [`ring-mqtt`](https://github.com/tsightler/ring-mqtt), auto-stream on motion/ding. **Orange Pi 5** (Rockchip MPP/RGA hardware decode+scale, low CPU). |
-| [`scripts/software-ring-doorbell.py`](scripts/software-ring-doorbell.py) | Same Ring automation, **pure software** — runs on any Linux box (x86, Pi, NAS…). |
-| `scripts/orangepi-doorbell.sh` / `-hw.sh` | Generic RTSP doorbell over TCP (older variants). |
+| [`scripts/ring-doorbell-orangepi.py`](scripts/ring-doorbell-orangepi.py) | **Ring** doorbell/cameras via [`ring-mqtt`](https://github.com/tsightler/ring-mqtt), auto-stream on motion/ding. **Orange Pi 5** (Rockchip MPP/RGA hardware decode+scale, low CPU). |
+| [`scripts/ring-doorbell-software.py`](scripts/ring-doorbell-software.py) | Same Ring automation, **pure software** — runs on any Linux box (x86, Pi, NAS…). |
+| [`scripts/doorbell_mpeg4_orangepi.sh`](scripts/doorbell_mpeg4_orangepi.sh) | A plain **RTSP** camera → Toon, on an Orange Pi 5. |
 
 The Ring scripts also call the Toon's **`/show`** and **`/hide`** HTTP endpoints
 (port 8765, served by freetoon's `doorbell_daemon`) so the video pops up automatically on an
@@ -296,6 +297,38 @@ vpu_stream --codec h264 --overlay --rect 0 0 800 480 --rtsp rtsp://<ring-mqtt ho
 Not every model works. The doorbell tested sends 1280×720 Main profile, which is
 fine; another Ring camera sends 1920×1080 High profile, which isn't. To check
 yours: `ffprobe -rtsp_transport tcp rtsp://<ring-mqtt host>:8554/<camera id>_live`.
+
+#### Ring on the doorbell or motion
+
+[`scripts/ring-to-toon.py`](scripts/ring-to-toon.py) shows a Ring camera on the
+Toon when somebody presses the doorbell or moves, and hides it again. It passes
+the video on without transcoding, so a Raspberry Pi or NAS is enough. You need
+ring-mqtt with its MQTT broker, a Toon with freetoon and `vpu_stream` v1.6, and:
+
+```sh
+sudo apt install python3-paho-mqtt ffmpeg
+python3 ring-to-toon.py setup      # asks a few questions and finds your cameras by name
+python3 ring-to-toon.py test       # shows a camera on the Toon right now
+python3 ring-to-toon.py            # waits for the doorbell or motion
+python3 ring-to-toon.py service    # how to start it automatically
+```
+
+On the Toon, go to Settings > Smart Home & Integrations > VPU Video, and set
+Enable on, Mode to TCP and Codec to H.264.
+
+Your settings, with any passwords, are in `~/.config/ring-to-toon.ini` and not in
+the script. `setup` also looks at the video of each camera:
+
+- **The Toon can play it** (H.264 Main profile up to 1280×720): it is sent as it is.
+- **The Toon can't play it** (1920×1080 or High profile, for example): the script
+  offers to convert it on your computer.
+- **Fisheye correction** straightens the bent picture of a doorbell. It is off
+  unless you ask for it, because the video then has to be converted too. The
+  values are for a Ring doorbell with a 1280×720 picture; for another model,
+  change `fisheye_lens` and `fisheye_view` in the settings. To only lose the dark
+  edges, without converting anything, use the zoom option above.
+
+The live view uses the battery of a battery-powered camera.
 
 **OpenIPC cameras** (Majestic). On the camera:
 

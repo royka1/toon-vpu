@@ -1106,22 +1106,31 @@ MPEG-4 stayed fine and the player logged no errors. It is not the zoom.
 - The trigger is unknown. Killing the player 12 times during H.264, and switching
   9 times between MPEG-4 and H.264, didn't bring it back on 2.2.2.
 
-**Firmware 2.2.5.** TO2 in `prebuilt/` reports version 2.2.2. The file for the
-mainline `coda` driver, `v4l-codadx6-imx27.bin`, is 2.2.5, the only version that
-driver lists for the CodaDX6. (Mainline only has *encoders* for this chip.) To
-load it with this library, swap the 16-bit halves of each 32-bit word and put
-TO2's 16-byte header in front; `VPU_FW_PATH=<folder>` then tries it without
-installing.
+**Firmware 2.2.5** is in `prebuilt/` since v1.5; before, it was 2.2.2. It comes from
+`v4l-codadx6-imx27.bin`, the file for the mainline `coda` driver, which lists only
+2.2.5 for the CodaDX6. (Mainline only has *encoders* for this chip.) Converting it:
+`prebuilt/firmware/README.md`. `VPU_FW_PATH=<folder>` tries another firmware without
+installing it. It needed two changes, which 2.2.2 doesn't mind:
 
-- As is, it stops after 10 pictures with -3/-1 as buffer numbers: it wants shown
-  buffers released, and `vpu_DecClrDispFlag()` clears the wrong register. For the
-  i.MX27 `BIT_FRM_DIS_FLG_0..3` should be 0x150–0x15C, not 0x140–0x14C. 2.2.2
-  doesn't care. **This is not fixed in `lib/` yet.**
-- With that changed in a test build, 720p and 360p H.264 and MPEG-4 all play, at
-  the same speed as with 2.2.2, and 9 switches between MPEG-4 and H.264 went
-  well. The change also works with 2.2.2; one MPEG-4 run stalled at its start,
-  right after a run with 2.2.5, and five more didn't.
-- Not known: whether 2.2.5 prevents the stripes, and how it does over days.
+- **Shown buffers must be released.** `vpu_DecClrDispFlag()` cleared the wrong
+  register: on the i.MX27 `BIT_FRM_DIS_FLG_0..3` are 0x150–0x15C, not 0x140–0x14C.
+  Without this it stops once all buffers are used, with -3/-1 as buffer numbers.
+- **Long SEI messages hang it.** One that fills a whole 512-byte block of the
+  bitstream buffer keeps the decoder busy forever: always from about 1100 bytes,
+  and at some alignments from about 512. x264's is 620–700. The player turns SEI
+  into filler data (`h264_hide_sei()`); filler of any length and place is fine.
+  The recoder never passed SEI on.
+
+Tested on a Toon with 2.2.5: 720p Main, 360p Baseline, `--rotate`, zoom, MPEG-4
+at 25 fps, 9 switches between MPEG-4 and H.264, and 36 s each of 360p and 720p
+without a hiccup. RTP only in a simulator. Not known: whether 2.2.5 prevents the
+stripes, and how it does over days.
+
+**Don't read a lot from the Toon's flash while the VPU works.** A `grep` through
+`/usr/lib` left the NAND driver waiting forever in `mxc_nand_command`: everything
+that touched the flash hung until a power cycle. 720p playback froze on its first
+picture in the minutes before, with either firmware, and never after the restart.
+It happened once; that the VPU's bus load had a part in it is a guess.
 
 ## How to spend my (Claude's) remaining time
 

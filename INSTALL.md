@@ -69,11 +69,11 @@ Expected:
 
 ```
 f30d3a2069b59670c08f64e68363f36c1f32a1a222de3d7e018d6c036acad858  ./firmware/vpu_fw_imx27_TO1.bin
-48861403fb5246e1f5dc48d01ea601a2e06b7857b10fcb8612ff9b470470786b  ./firmware/vpu_fw_imx27_TO2.bin
-d6462d60a0739db28fd5812b4365427d7fa1c26a6e829af86cc1ac7a9129c581  ./libvpu.a
-af7e339599deaa6205b4f53cecea0938e7750e82651d38a0e0ed6392473d551a  ./mxc_vpu.ko
-511b53add846a12c4e6b7c71ff893162f3d044eb17f1471c177e17885c7186aa  ./vpu_dec_fb3
-dc2404f05fd0d08c559109fb39cd7b97105b72a003c0779337d3c60e3c47b373  ./vpu_stream
+48861403fb5246e1f5dc48d01ea601a2e06b7857b10fcb8612ff9b470470786b  ./firmware/vpu_fw_imx27_TO2-2.2.2.bin
+facb122c6e8b672ba603d948ef695bb49b0d0163acd68dd1c0d38c194353b4ea  ./firmware/vpu_fw_imx27_TO2.bin
+98099e3587d6560a381915be23e3bc494271cd7a8e8b17a2308f09fd8e3f569c  ./libvpu.a
+18033e8d9d581d09c99bdc8525746c8e1104c8238ea6f2c8eaa6742120d9fa54  ./mxc_vpu.ko
+ca4f5998cf99300c13c8c156e0ab665f02191142a276b7d41897674e68657656  ./vpu_stream
 ```
 
 ---
@@ -92,6 +92,12 @@ silicon revisions are bundled here:
 prebuilt/firmware/vpu_fw_imx27_TO1.bin     (65552 bytes — TO1 silicon)
 prebuilt/firmware/vpu_fw_imx27_TO2.bin     (65552 bytes — TO2 silicon; the Toon)
 ```
+
+> **Updating from v1.4 or older?** This is firmware **2.2.5**; before it was
+> 2.2.2. Install the new `vpu_stream` (step 2) at the same time, as an older
+> player freezes on 2.2.5. The other way around is fine: the new player also
+> runs on 2.2.2. To check, look for `VPU firmware 2.2.5` in the player's log.
+> The old one is kept as `prebuilt/firmware/vpu_fw_imx27_TO2-2.2.2.bin`.
 
 See [`prebuilt/firmware/README.md`](prebuilt/firmware/README.md) for the
 provenance and license (Freescale `firmware-imx` EULA — redistributable
@@ -125,12 +131,12 @@ scp prebuilt/mxc_vpu.ko \
 
 # userspace
 ssh root@<toon> 'mkdir -p /root/vpu'
-scp prebuilt/vpu_stream prebuilt/vpu_dec_fb3 root@<toon>:/root/vpu/
+scp prebuilt/vpu_stream root@<toon>:/root/vpu/
 
 # helper scripts
 scp scripts/toon-doorbell.sh root@<toon>:/root/vpu/doorbell.sh
 
-ssh root@<toon> 'chmod +x /root/vpu/vpu_stream /root/vpu/vpu_dec_fb3 /root/vpu/doorbell.sh'
+ssh root@<toon> 'chmod +x /root/vpu/vpu_stream /root/vpu/doorbell.sh'
 ```
 
 ### 3. Load the module
@@ -227,6 +233,7 @@ ssh root@<toon> '
 | `lsmod` Oops, garbage ioctl outputs | Same as above — `struct module` ABI mismatch. The 0x148 vs 0x124 check catches this. |
 | `vpu_Init` fails with "firmware open failed" | Firmware blob missing at `/lib/firmware/vpu/vpu_fw_imx27_TO2.bin`. |
 | `vpu_stream` aborts after a few minutes | You're using a stale `mxc_vpu.ko` from before the futex / share-mem fix. Reinstall from `prebuilt/`. |
+| H.264 or MPEG-4 freezes after a few pictures | `vpu_stream` from v1.4 or older with firmware 2.2.5. Install the current `prebuilt/vpu_stream`. |
 | Stream connects but the picture is wrong colors | Sender isn't doing `in_range=pc:out_range=tv` + `colormatrix=bt709:bt601` — use the scripts in `scripts/` as-is. |
 | Picture is half-width and tinted weirdly after a reboot | `fb0` came back at 32bpp (the Toon's Qt-gui prefers it; vpu_stream's startup log will say `fb0: 800x480 32bpp …`). The current `prebuilt/vpu_stream` widens RGB565 → the panel's BGR666 layout in the blit and handles this. If you're seeing this, you're on an older binary — reinstall `prebuilt/vpu_stream`. |
 

@@ -42,7 +42,7 @@ hardware. See [Display / rendering paths](#display--rendering-paths).
 | `lib/`        | Freescale `imx-lib/vpu` patched to talk to this driver (kernel-side register ioctls, no MX27 detection assumption, etc.). Builds `libvpu.a`. |
 | `apps/`       | Two userspace players linked against `libvpu.a`, and the H.264 Main → Baseline recoder (`h264_recode.c`, `h264_feed.c`). |
 | `scripts/`    | Run-on-the-Toon + run-on-the-sender helpers. |
-| `prebuilt/`   | **Ready-to-install binaries for the Toon's exact kernel** (`2.6.36-R10-h28`, ARM `armv5tejl`): `mxc_vpu.ko`, `libvpu.a`, `vpu_stream`, `vpu_dec_fb3`, and the Freescale VPU firmware (`firmware/vpu_fw_imx27_TO{1,2}.bin`), with `SHA256SUMS`. |
+| `prebuilt/`   | **Ready-to-install binaries for the Toon's exact kernel** (`2.6.36-R10-h28`, ARM `armv5tejl`): `mxc_vpu.ko`, `libvpu.a`, `vpu_stream`, and the Freescale VPU firmware (version **2.2.5** for the Toon, in `firmware/`), with `SHA256SUMS`. |
 | `reference/`  | Original Freescale 2.6.35 BSP eMMA PrP code we ported into the driver. |
 | `INSTALL.md`  | **Step-by-step Toon install using `prebuilt/`** — start here if you don't want to compile anything. |
 | `HANDOFF.md`  | **Current** detailed technical notes — the PP/PrP wiring, fb0/fb1 paths, every gotcha and dead end, register addresses. Read this before changing the driver. (`HANDOVER.md` is the earlier write-up.) |
@@ -150,6 +150,10 @@ the network light.
 - **Firmware** — copy the Freescale VPU blobs into **`/lib/firmware/vpu/`**
   (`vpu_fw_imx27_TO1.bin` + `vpu_fw_imx27_TO2.bin`, in [`prebuilt/firmware/`](prebuilt/firmware)).
   The driver loads them at `vpu_Init`.
+  Since v1.5 this is firmware **2.2.5** instead of 2.2.2, and it needs the
+  `vpu_stream` from v1.5 or later: **update both together**, an older player
+  freezes on it. `vpu_stream` logs the version it runs, `VPU firmware 2.2.5`.
+  More, and how to go back: [firmware README](prebuilt/firmware/README.md).
 - **Auto-load the driver EARLY at boot** — add to **`/etc/modules`**:
   ```
   mxc_vpu vpu_div=1 hclk_max=1 iram_size=0xb000 allow_prp=1
@@ -263,9 +267,8 @@ log says which part is shown. With the Ring doorbell by day, the CPU load was
 61–71% at zoom 1 to 3, still at about 15 fps. H.264 only, and not together with
 `--rotate`.
 
-Zoom needs an `mxc_vpu.ko` built from this source: **the one in `prebuilt/`
-doesn't have it yet**. With an older module `vpu_stream` says so and shows the
-whole picture.
+Zoom needs the `mxc_vpu.ko` from v1.5 or later. With an older module
+`vpu_stream` says so and shows the whole picture.
 
 Set the camera to:
 

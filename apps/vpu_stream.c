@@ -1369,7 +1369,14 @@ static int rtp_direct_append_nal(DecHandle h, struct h264_rtp_state *st,
 				 const unsigned char *nal, int len)
 {
 	static const unsigned char sc[] = { 0, 0, 0, 1 };
+	static const unsigned char filler[] = { 0, 0, 0, 1, 12 };
 
+	/* see h264_hide_sei(); may be only the start of the NAL unit */
+	if (len > 0 && (nal[0] & 0x1f) == 6) {
+		if (rtp_direct_append(h, st, filler, sizeof(filler)) < 0)
+			return -1;
+		return rtp_direct_append(h, st, nal + 1, len - 1);
+	}
 	if (rtp_direct_append(h, st, sc, sizeof(sc)) < 0)
 		return -1;
 	return rtp_direct_append(h, st, nal, len);
@@ -1961,8 +1968,25 @@ static RetCode dec_close_guarded(DecHandle h)
 static unsigned char g_pre[64 * 1024];
 static int g_pre_len, g_pre_pos;
 
+/* Firmware 2.2.5 hangs on an SEI message that fills a whole 512-byte block of
+ * the bitstream buffer; x264's are long enough. Nothing here needs them, so turn
+ * them into filler data. Takes the stream in pieces, each byte once. */
+static void h264_hide_sei(unsigned char *p, int n)
+{
+	static int zeros, start;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		if (start && (p[i] & 0x1f) == 6)
+			p[i] = 12;
+		start = zeros >= 2 && p[i] == 1;
+		zeros = p[i] ? 0 : zeros + 1;
+	}
+}
+
 static int feed(DecHandle h, int block)
 {
+	static unsigned char buf[FEED_CHUNK_SIZE];
 	PhysicalAddress rd, wr; Uint32 space;
 	int off, chunk, n;
 	if (vpu_DecGetBitstreamBuffer(h, &rd, &wr, &space) != RETCODE_SUCCESS)
@@ -1975,6 +1999,8 @@ static int feed(DecHandle h, int block)
 	if (g_pre_pos < g_pre_len) {
 		n = g_pre_len - g_pre_pos;
 		if (n > chunk) n = chunk;
+		if (g_codec == STD_AVC)
+			h264_hide_sei(g_pre + g_pre_pos, n);
 		memcpy((void *)(bs.virt_uaddr + off), g_pre + g_pre_pos, n);
 		g_pre_pos += n;
 		vpu_DecUpdateBitstreamBuffer(h, n);
@@ -1992,7 +2018,15 @@ static int feed(DecHandle h, int block)
 		if (poll(&pfd, 1, 300) <= 0) return -2;   /* timeout: no data yet */
 	}
 	fcntl(sock, F_SETFL, block ? 0 : O_NONBLOCK);
-	n = recv(sock, (void *)(bs.virt_uaddr + off), chunk, 0);
+	if (g_codec == STD_AVC) {
+		n = recv(sock, buf, chunk, 0);
+		if (n > 0) {
+			h264_hide_sei(buf, n);
+			memcpy((void *)(bs.virt_uaddr + off), buf, n);
+		}
+	} else {
+		n = recv(sock, (void *)(bs.virt_uaddr + off), chunk, 0);
+	}
 	if (n > 0) { vpu_DecUpdateBitstreamBuffer(h, n); return n; }
 	if (n == 0) return 0;        /* peer closed */
 	return -1;                   /* EAGAIN */
@@ -3492,6 +3526,14 @@ int main(int argc, char **argv)
 	hb();
 	g_hb_active = 1;
 	if (vpu_Init(NULL) != RETCODE_SUCCESS) { fprintf(stderr, "vpu_Init fail\n"); return 1; }
+	{
+		vpu_versioninfo ver;
+
+		memset(&ver, 0, sizeof(ver));
+		if (vpu_GetVersionInfo(&ver) == RETCODE_SUCCESS)
+			printf("VPU firmware %d.%d.%d\n", ver.fw_major,
+			       ver.fw_minor, ver.fw_release);
+	}
 	bs.size = STREAM_BUF_SIZE;
 	if (IOGetPhyMem(&bs) || IOGetVirtMem(&bs) <= 0) { fprintf(stderr, "bs alloc\n"); return 1; }
 	prp_fd = open("/dev/mxc_vpu", O_RDWR);

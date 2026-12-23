@@ -78,10 +78,19 @@
 #define BIT_SEARCH_RAM_BASE_ADDR	0x140
 #define BIT_SEARCH_RAM_SIZE		0x144
 
+#ifdef IMX27ADS
+/* Checked on the Toon. Firmware 2.2.5 stops decoding when all buffers are still
+ * marked as in use here; 2.2.2 doesn't care. */
+#define BIT_FRM_DIS_FLG_0		0x150
+#define BIT_FRM_DIS_FLG_1		0x154
+#define BIT_FRM_DIS_FLG_2		0x158
+#define BIT_FRM_DIS_FLG_3		0x15C
+#else
 #define	BIT_FRM_DIS_FLG_0		0x140
 #define BIT_FRM_DIS_FLG_1		0x144
 #define	BIT_FRM_DIS_FLG_2		0x148
 #define	BIT_FRM_DIS_FLG_3		0x14C
+#endif
 
 #define CMD_SET_FRAME_AXI_BIT_ADDR	0x190
 #define CMD_SET_FRAME_AXI_BIT_DIVX3_ADDR	0x194

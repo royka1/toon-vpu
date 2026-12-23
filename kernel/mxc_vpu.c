@@ -581,8 +581,9 @@ static int pp_hw_reset(void)
 	return 0;
 }
 
-/* One-shot hardware YUV420(planar) -> RGB565 with PP resize. */
-static int pp_convert(struct vpu_pp_convert *c)
+/* One-shot hardware YUV420(planar) -> RGB565 with PP resize. src_cb and src_cr
+ * are 0 for a whole picture: its chroma planes follow the luma plane. */
+static int pp_convert(struct vpu_pp_convert *c, u32 src_cb, u32 src_cr)
 {
 	u16 resize_tbl[PP_TBL_MAX];
 	u32 ysz;
@@ -620,7 +621,7 @@ static int pp_convert(struct vpu_pp_convert *c)
 		       c->dst_w, c->dst_h, c->dst_stride, dst_bpp);
 		return -EINVAL;
 	}
-	if ((c->src_y | c->dst_rgb) & 3) {
+	if ((c->src_y | src_cb | src_cr | c->dst_rgb) & 3) {
 		printk(KERN_DEBUG "vpu: PP addr align fail src=0x%x dst=0x%x\n",
 		       c->src_y, c->dst_rgb);
 		return -EINVAL;
@@ -654,9 +655,13 @@ static int pp_convert(struct vpu_pp_convert *c)
 	 */
 	src_layout_h = (c->src_h + 15) & ~15;
 	ysz = c->src_stride * src_layout_h;
+	if (!src_cb) {
+		src_cb = c->src_y + ysz;
+		src_cr = src_cb + (ysz >> 2);
+	}
 	PPW(PP_SOURCE_Y_PTR, c->src_y);
-	PPW(PP_SOURCE_CB_PTR, c->src_y + ysz);
-	PPW(PP_SOURCE_CR_PTR, c->src_y + ysz + (ysz >> 2));
+	PPW(PP_SOURCE_CB_PTR, src_cb);
+	PPW(PP_SOURCE_CR_PTR, src_cr);
 	PPW(PP_DEST_RGB_PTR, c->dst_rgb);
 	PPW(PP_QUANTIZER_PTR, c->src_qp);
 
@@ -1344,7 +1349,18 @@ static long vpu_ioctl(struct file *filp, unsigned int cmd,
 
 			if (copy_from_user(&cvt, (void __user *)arg, sizeof(cvt)))
 				return -EFAULT;
-			ret = pp_convert(&cvt);
+			ret = pp_convert(&cvt, 0, 0);
+			break;
+		}
+	case VPU_IOC_PP_CONVERT_PART:
+		{
+			struct vpu_pp_convert_part part;
+
+			if (copy_from_user(&part, (void __user *)arg, sizeof(part)))
+				return -EFAULT;
+			if (!part.src_cb || !part.src_cr || part.cvt.src_qp)
+				return -EINVAL;
+			ret = pp_convert(&part.cvt, part.src_cb, part.src_cr);
 			break;
 		}
 	case VPU_IOC_PP_SET_CSC:

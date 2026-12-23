@@ -80,7 +80,9 @@ struct vpu_prp_convert {
 	u32 src_stride;		/* Y line stride (>= src_w) */
 	u32 dst_rgb;		/* phys addr of RGB565 output */
 	u32 dst_w, dst_h;	/* output dimensions (PrP resizes src -> dst) */
-	u32 dst_stride;		/* output line stride in bytes (>= dst_w*2) */
+	u32 dst_stride;		/* output line stride in bytes (>= dst_w*bytes_per_pixel) */
+	u32 dst_bpp;		/* output bits per pixel: 16 (RGB565) or 32 (XRGB8888) */
+	u32 in_fmt;		/* 0=YUV420 (default), PRP_PIXIN_RGB565=0x2CA00565 for RGB565 input */
 };
 #define VPU_IOC_PRP_CONVERT	_IO(VPU_IOC_MAGIC, 22)
 
@@ -96,6 +98,8 @@ struct vpu_pp_convert {
 	u32 dst_rgb;
 	u32 dst_w, dst_h;
 	u32 dst_stride;
+	u32 dst_bpp;		/* output bits per pixel: 16 or 32 */
+	u32 src_qp;		/* physical addr of QP buffer for deblock; 0 = off */
 };
 #define VPU_IOC_PP_CONVERT	_IO(VPU_IOC_MAGIC, 23)
 
@@ -112,6 +116,22 @@ struct vpu_pp_csc {
 };
 #define VPU_IOC_PP_SET_CSC	_IO(VPU_IOC_MAGIC, 24)
 #define VPU_IOC_PP_GET_CSC	_IO(VPU_IOC_MAGIC, 25)
+
+/*
+ * Like VPU_IOC_PP_CONVERT, but shows only a part of the picture (zoom): src_y
+ * is the first luma sample of that part, src_cb and src_cr are the chroma
+ * samples belonging to it, src_w x src_h its size and src_stride still that of
+ * the whole picture. All three addresses must be a multiple of 4, so the part
+ * starts at a multiple of 8 pixels, on an even line. No deblocking.
+ *
+ * A NULL argument fails with EFAULT. Drivers without this ioctl return 0 for
+ * it, like for any other they don't know, so that is how to tell.
+ */
+struct vpu_pp_convert_part {
+	struct vpu_pp_convert cvt;
+	u32 src_cb, src_cr;
+};
+#define VPU_IOC_PP_CONVERT_PART	_IO(VPU_IOC_MAGIC, 26)
 
 #define BIT_CODE_RUN			0x000
 #define BIT_CODE_DOWN			0x004

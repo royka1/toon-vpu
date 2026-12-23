@@ -1070,6 +1070,59 @@ Two fixes on the way, for RTP/RTSP in general: UDP sockets no longer have their
 receive buffer cut to 32K (an I picture of 30+ packets never got through), and
 NAL units may be 448K instead of 128K.
 
+## 2026-12-23 Zoom, and what is known about the H.264 stripes
+
+**Zoom** (`--zoom N[,X,Y]`, `camera_zoom=`). All strips are still decoded, since
+intra prediction needs what is left of them; only the part to show is painted.
+`VPU_IOC_PP_CONVERT_PART` takes the chroma addresses separately, so the PP can
+start anywhere in a buffer. An older module returns 0 for ioctls it doesn't know,
+so `pp_has_part()` probes with a NULL argument: only the new one gives `EFAULT`.
+`place_zoomed()` picks the nearest part the PP's scaling table allows.
+
+Tested on a Toon with the new module loaded by hand (not installed) and the Ring
+doorbell (720p Main, 15 fps), by day, about 13 s per setting, full screen:
+
+| | `1` | `1.5,62,45` | `2,62,45` | `3,68,40` |
+|---|---|---|---|---|
+| Part shown | 1200×720 | 800×480 | 600×360 | 400×240 |
+| Shown | 14.5–15.4 fps | 14.8–15.6 fps | 14.4–15.4 fps | 14.0–15.1 fps |
+| PP per picture | 24–27 ms | 13–14 ms | 8–10 ms | 6 ms |
+| CPU | 61% | 65% | 63% | 71% |
+| Screen against the source | 42 dB | 44 dB | 40 dB | 36 dB |
+
+The PP's time goes with the pixels it reads. The VPU stays at 30–33 ms.
+
+**`kernel/mxc_vpu.h` was outdated**: it lacked `dst_bpp`, `in_fmt` and `src_qp`.
+It is now the header the driver is really built with, plus the new ioctl.
+
+**The stripes from 2026-05-26 came back once**, in the middle of these tests:
+every H.264 picture striped (10–15 dB), at any zoom and without zoom, while
+MPEG-4 stayed fine and the player logged no errors. It is not the zoom.
+
+- Clearing registers 0x100–0x1FC before starting the firmware doesn't help. A
+  clip without deblocking is striped too.
+- It went away without a reboot: the first H.264 run with firmware 2.2.5 (below)
+  was clean, and so was 2.2.2 after it. Seen once, so it may be a coincidence.
+- The trigger is unknown. Killing the player 12 times during H.264, and switching
+  9 times between MPEG-4 and H.264, didn't bring it back on 2.2.2.
+
+**Firmware 2.2.5.** TO2 in `prebuilt/` reports version 2.2.2. The file for the
+mainline `coda` driver, `v4l-codadx6-imx27.bin`, is 2.2.5, the only version that
+driver lists for the CodaDX6. (Mainline only has *encoders* for this chip.) To
+load it with this library, swap the 16-bit halves of each 32-bit word and put
+TO2's 16-byte header in front; `VPU_FW_PATH=<folder>` then tries it without
+installing.
+
+- As is, it stops after 10 pictures with -3/-1 as buffer numbers: it wants shown
+  buffers released, and `vpu_DecClrDispFlag()` clears the wrong register. For the
+  i.MX27 `BIT_FRM_DIS_FLG_0..3` should be 0x150–0x15C, not 0x140–0x14C. 2.2.2
+  doesn't care. **This is not fixed in `lib/` yet.**
+- With that changed in a test build, 720p and 360p H.264 and MPEG-4 all play, at
+  the same speed as with 2.2.2, and 9 switches between MPEG-4 and H.264 went
+  well. The change also works with 2.2.2; one MPEG-4 run stalled at its start,
+  right after a run with 2.2.5, and five more didn't.
+- Not known: whether 2.2.5 prevents the stripes, and how it does over days.
+
 ## How to spend my (Claude's) remaining time
 
 I have ~9% of weekly usage left. Highest leverage uses:

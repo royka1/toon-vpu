@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
@@ -119,6 +120,13 @@ struct vpu_pp_convert {
 };
 #define VPU_IOC_PP_CONVERT   _IO('V', 23)
 
+/* The same for a part of the picture; see kernel/mxc_vpu.h */
+struct vpu_pp_convert_part {
+	struct vpu_pp_convert cvt;
+	unsigned int src_cb, src_cr;
+};
+#define VPU_IOC_PP_CONVERT_PART _IO('V', 26)
+
 /* ---- fb1 (DISP0 FG) hardware graphic-window overlay (--overlay) ----
  * The i.MX27 LCDC composites this FG plane over the BG plane (fb0, the UI)
  * in hardware -- no fbdev cutout needed. fb1 MUST be 16bpp (mx2fb driver is
@@ -214,6 +222,11 @@ static int g_pp_deblock = 0;  /* --pp-deblock: enable PP post-deblocking filter 
  * D1) are recoded on the CPU first. 0 = never, 1 = when needed, 2 = always. */
 static int g_recode = 1;
 static volatile int g_recoding = 0;	/* this session's stream is */
+/* --zoom: 0 = whole picture, stretched to the output. Otherwise show a part of
+ * it in its true shape: 1 = as much as fits, 2 = half of that in each direction.
+ * The part's centre is at g_zoom_x, g_zoom_y percent of the picture. */
+static double g_zoom = 0;
+static int g_zoom_x = 50, g_zoom_y = 50;
 
 struct render_state {
 	int prp_fd;
@@ -232,6 +245,8 @@ struct render_state {
 	int *pp_ok;
 	int dummy_rgb;
 	unsigned int qp_phys;	/* PP deblock: QP buffer phys addr; 0=off */
+	int part;		/* show src_w x src_h from src_x, src_y only */
+	unsigned int src_x, src_y;
 };
 
 static const char *output_mode_name(void)
@@ -265,6 +280,11 @@ static int render_frame_cpu(struct render_state *r, int idx,
 	cstride = r->stride / 2;
 	u = y + r->stride * r->aligned_h;
 	v = u + cstride * (r->aligned_h / 2);
+	if (r->part) {
+		y += r->src_y * r->stride + r->src_x;
+		u += r->src_y / 2 * cstride + r->src_x / 2;
+		v += r->src_y / 2 * cstride + r->src_x / 2;
+	}
 
 	for (row = 0; row < r->out_h; row++) {
 		int sy = (row * (int)r->src_h) / r->out_h;
@@ -354,7 +374,20 @@ try_convert:
 		p.dst_stride = c.dst_stride;
 		p.dst_bpp = c.dst_bpp;
 		p.src_qp = r->qp_phys;
-		cvt_rc = ioctl(r->prp_fd, VPU_IOC_PP_CONVERT, &p);
+		if (r->part) {
+			struct vpu_pp_convert_part pt;
+			unsigned int ysize = c.src_stride * c.src_h;
+
+			pt.cvt = p;
+			pt.cvt.src_qp = 0;
+			pt.cvt.src_y += r->src_y * c.src_stride + r->src_x;
+			pt.src_cb = p.src_y + ysize + r->src_x / 2 +
+				    r->src_y / 2 * (c.src_stride / 2);
+			pt.src_cr = pt.src_cb + ysize / 4;
+			cvt_rc = ioctl(r->prp_fd, VPU_IOC_PP_CONVERT_PART, &pt);
+		} else {
+			cvt_rc = ioctl(r->prp_fd, VPU_IOC_PP_CONVERT, &p);
+		}
 		if (cvt_rc == 0) {
 			used_pp = 1;
 		} else if (disable_pp_on_fail &&
@@ -2158,15 +2191,16 @@ static int clamp_int(int v, int lo, int hi)
 	return v;
 }
 
-static int cfg_get_int(const char *name, int def, int lo, int hi)
+/* The value of `name` in toonui.cfg; false if it isn't there. */
+static int cfg_get_str(const char *name, char *val, int size)
 {
 	FILE *f;
 	char line[256];
-	int val = def;
+	int found = 0;
 
 	f = fopen(CFG_PATH, "r");
 	if (!f)
-		return def;
+		return 0;
 
 	while (fgets(line, sizeof(line), f)) {
 		char *k = trim_ws(line);
@@ -2181,12 +2215,48 @@ static int cfg_get_int(const char *name, int def, int lo, int hi)
 		v = trim_ws(eq + 1);
 		k = trim_ws(k);
 		if (!strcmp(k, name)) {
-			val = atoi(v);
+			snprintf(val, size, "%s", v);
+			found = 1;
 			break;
 		}
 	}
 	fclose(f);
-	return clamp_int(val, lo, hi);
+	return found;
+}
+
+static int cfg_get_int(const char *name, int def, int lo, int hi)
+{
+	char val[256];
+
+	return clamp_int(cfg_get_str(name, val, sizeof(val)) ? atoi(val) : def,
+			 lo, hi);
+}
+
+/* "1.5" or "1.5,60,40"; 0 or "off" for the whole picture */
+static int parse_zoom(const char *s)
+{
+	double zoom;
+	int x = 50, y = 50, n = 0;
+
+	if (!strcmp(s, "off")) {
+		g_zoom = 0;
+		return 0;
+	}
+	if (sscanf(s, "%lf%n", &zoom, &n) != 1)
+		return -1;
+	if (s[n]) {
+		s += n;
+		n = 0;
+		if (sscanf(s, " , %d , %d %n", &x, &y, &n) != 2 || !n || s[n])
+			return -1;
+	}
+	if ((zoom != 0 && !(zoom >= 1 && zoom <= 4)) || x < 0 || x > 100 ||
+	    y < 0 || y > 100)
+		return -1;
+	g_zoom = zoom;
+	g_zoom_x = x;
+	g_zoom_y = y;
+	return 0;
 }
 
 static int set_codec_name(const char *name)
@@ -2223,6 +2293,9 @@ static void print_help(const char *argv0)
 	printf("  --prebuffer KB          Poll-wait for data when bitstream buffer below threshold\n");
 	printf("  --recode auto|off|on    Recode H.264 the VPU can't decode on the CPU: Main\n");
 	printf("                          profile, and up to 1280x720 (default auto)\n");
+	printf("  --zoom N[,X,Y]          H.264: show a part of the picture, enlarged N times\n");
+	printf("                          (1 to 4), around X%%,Y%% of it (default 50,50).\n");
+	printf("                          --zoom 1 only cuts off what doesn't fit the screen\n");
 	printf("  --pp-deblock            Enable PP post-deblocking filter (needs QP from decoder)\n");
 	printf("  --cpu-render            CPU YUV420->RGB565 path for comparison\n");
 	printf("  --dec-iram              Experimental: enable i.MX27 decoder IRAM registers\n");
@@ -2560,7 +2633,7 @@ out:
  * strips are painted right to left, each covering the left margin of the one
  * after it. */
 struct strip_place {
-	int src_w, x, w;
+	int src_x, src_w, x, w;		/* w = 0: not on the screen */
 };
 
 static int gcd(int a, int b)
@@ -2619,6 +2692,7 @@ static int place_strips(const struct h264_feed_format *f, int *w, int *h,
 					break;
 			if (need > most)
 				break;
+			o[k].src_x = 0;
 			o[k].src_w = need;
 			o[k].x = x * ow / W;
 			o[k].w = need * ow / W;
@@ -2630,6 +2704,114 @@ static int place_strips(const struct h264_feed_format *f, int *w, int *h,
 		}
 	}
 	return -1;
+}
+
+/* Whether the driver can scale a part of a picture. One that doesn't know the
+ * ioctl returns success. */
+static int pp_has_part(int fd)
+{
+	return ioctl(fd, VPU_IOC_PP_CONVERT_PART, NULL) < 0 && errno == EFAULT;
+}
+
+struct zoom_view {
+	int x, y, w, h;			/* in pixels of the picture */
+};
+
+/* Divide the cw pixels from x0 on over the strips. Every piece must start at a
+ * multiple of 8 and land on an even pixel. Returns how far the cuts are from
+ * the best place in total, or -1 if it can't be done. */
+static int cut_strips(const struct h264_feed_format *f, int x0, int cw, int w,
+		      struct strip_place *o)
+{
+	int from = x0, end = x0 + cw, away = 0, k;
+
+	for (k = 0; k < f->strips; k++) {
+		const struct h264_recode_geometry *g = &f->strip[k];
+		int gx = f->strips > 1 ? g->x : 0, to = end;
+
+		if (k < f->strips - 1) {
+			/* Strips aren't exact right at their edges. */
+			int lo = g[1].x + 16, hi = gx + g->w - 16, d;
+			int best = g[1].show_x;
+
+			if (lo <= from) {
+				to = from;	/* the next strip has it all */
+			} else if (hi < end) {
+				for (d = 0; d < 80; d = d > 0 ? -d : 8 - d) {
+					int b = best + d;
+
+					if (b < lo || b > hi || b < from + 32 ||
+					    b > end - 32 || (b - x0) * w % cw ||
+					    ((b - x0) * w / cw & 1))
+						continue;
+					break;
+				}
+				if (d >= 80)
+					return -1;
+				to = best + d;
+				away += abs(d);
+			}
+		}
+		o[k].src_x = from - gx;
+		o[k].src_w = to - from;
+		o[k].x = (from - x0) * w / cw;
+		o[k].w = (to - x0) * w / cw - o[k].x;
+		from = to;
+	}
+	return away;
+}
+
+/* The part of the picture closest to what --zoom asks for that the PP can scale
+ * to exactly w x h. */
+static int place_zoomed(const struct h264_feed_format *f, int w, int h,
+			struct zoom_view *v, struct strip_place *o)
+{
+	int W = f->width & ~7, H = f->height & ~7, cw, ch, d;
+	double tw = W, th = (double)W * h / w, best = 1e9;
+
+	if (th > H) {
+		th = H;
+		tw = (double)H * w / h;
+	}
+	tw /= g_zoom;
+	th /= g_zoom;
+	for (cw = (int)(tw * 0.8) & ~7; cw <= W && cw <= tw * 1.25; cw += 8) {
+		int nh = pp_coeffs(cw, w), x;
+
+		if (nh <= 0 || cw < 32)
+			continue;
+		x = (int)(W * g_zoom_x / 100.0 - cw / 2.0 + 4) & ~7;
+		for (ch = (int)(th * 0.8) & ~7; ch <= H && ch <= th * 1.25; ch += 8) {
+			int nv = pp_coeffs(ch, h), y;
+			double shape = fabs(cw * th / (ch * tw) - 1);
+			double score = 5 * shape + fabs(cw / tw - 1);
+
+			if (nv <= 0 || ch < 32 || shape > 0.05 || score >= best ||
+			    (nh + nv > 40 && (nh > 40 || cw * h != ch * w)))
+				continue;
+			y = (int)(H * g_zoom_y / 100.0 - ch / 2.0) & ~1;
+			y = clamp_int(y, 0, H - ch);
+			for (d = 0; d <= 64; d = d > 0 ? -d : 8 - d) {
+				struct strip_place t[H264_RECODE_MAX_STRIPS];
+				int x0 = clamp_int(x + d, 0, W - cw), away;
+				double s;
+
+				away = cut_strips(f, x0, cw, w, t);
+				if (away < 0)
+					continue;
+				s = score + (double)abs(d) / W + away / 4000.0;
+				if (s >= best)
+					continue;
+				best = s;
+				memcpy(o, t, sizeof(t));
+				v->x = x0;
+				v->y = y;
+				v->w = cw;
+				v->h = ch;
+			}
+		}
+	}
+	return best < 1e9 ? 0 : -1;
 }
 
 /* Decode one picture. Returns its frame buffer, to be released after use with
@@ -2700,6 +2882,7 @@ static void recode_session(struct recode_out *out)
 	static FrameBuffer fb[32];
 	static struct render_state rs[H264_RECODE_MAX_STRIPS];
 	struct strip_place place[H264_RECODE_MAX_STRIPS];
+	struct zoom_view view = { 0, 0, 0, 0 };
 	struct h264_feed_format fmt;
 	struct h264_feed *feed;
 	struct h264_feed_stats st, st0;
@@ -2733,8 +2916,8 @@ static void recode_session(struct recode_out *out)
 	       fmt.width, fmt.height, fmt.strips, fmt.strips > 1 ? "s" : "",
 	       fmt.coded_w, fmt.coded_h);
 
-	w = out->has_rect ? out->w : fmt.width;
-	ht = out->has_rect ? out->h : fmt.height;
+	w = out->has_rect ? out->w : g_zoom > 0 ? out->fb_w : fmt.width;
+	ht = out->has_rect ? out->h : g_zoom > 0 ? out->fb_h : fmt.height;
 	if (out->has_rect) {
 		if (w > out->fb_w - out->x) w = out->fb_w - out->x;
 		if (ht > out->fb_h - out->y) ht = out->fb_h - out->y;
@@ -2744,7 +2927,19 @@ static void recode_session(struct recode_out *out)
 	}
 	n = w;
 	i = ht;
-	if (place_strips(&fmt, &w, &ht, place) < 0) {
+	if (g_zoom > 0) {
+		w &= ~1;
+		ht &= ~1;
+		if (w < 8 || ht < 8 || place_zoomed(&fmt, w, ht, &view, place) < 0) {
+			printf("recode: can't zoom %.2f times at %dx%d; showing "
+			       "the whole picture\n", g_zoom, w, ht);
+			view.w = 0;
+		} else {
+			printf("recode: zoom %.2f: %dx%d at (%d,%d) of the picture\n",
+			       g_zoom, view.w, view.h, view.x, view.y);
+		}
+	}
+	if (!view.w && place_strips(&fmt, &w, &ht, place) < 0) {
 		printf("recode: can't scale %dx%d to %dx%d (the PP goes down to "
 		       "1/2, or exactly 1/4)\n", fmt.width, fmt.height, n, i);
 		sleep(5);
@@ -2859,7 +3054,10 @@ static void recode_session(struct recode_out *out)
 		rs[k] = out->rs;
 		rs[k].fbmem = fbmem;
 		rs[k].src_w = place[k].src_w;
-		rs[k].src_h = fmt.height & ~7;
+		rs[k].src_h = view.w ? view.h : fmt.height & ~7;
+		rs[k].part = view.w > 0;
+		rs[k].src_x = place[k].src_x;
+		rs[k].src_y = view.y;
 		rs[k].aligned_h = ah;
 		rs[k].stride = stride;
 		rs[k].off_x = out->x + place[k].x;
@@ -2963,7 +3161,8 @@ static void recode_session(struct recode_out *out)
 		}
 		if (rc >= 0 && g_output_mode != OUTPUT_DECODE_ONLY && g_show) {
 			for (k = fmt.strips - 1; k >= 0; k--)
-				if (render_frame(&rs[k], idx[k], 1, 0, 1, &ms_pp,
+				if (place[k].w > 0 &&
+				    render_frame(&rs[k], idx[k], 1, 0, 1, &ms_pp,
 						 &ms_blit, &pp_n, &prp_n))
 					failed++;
 			if (g_overlay && !ov_gw_on)
@@ -3036,7 +3235,7 @@ int main(int argc, char **argv)
 	}
 
 	int port = 5000;
-	int codec_from_arg = 0, recode_from_arg = 0;
+	int codec_from_arg = 0, recode_from_arg = 0, zoom_from_arg = 0;
 	char *rtsp_source_url = NULL;
 	int rtp_listen_port = 0;
 	int dec_iram_arg = -1;
@@ -3104,6 +3303,13 @@ int main(int argc, char **argv)
 					fprintf(stderr, "--recode takes auto, off or on\n");
 					return 1;
 				}
+			} else if (!strcmp(argv[ai], "--zoom") && ai + 1 < argc) {
+				zoom_from_arg = 1;
+				if (parse_zoom(argv[++ai]) < 0) {
+					fprintf(stderr, "--zoom takes a number from 1 to 4, "
+						"or N,X,Y with X and Y in percent\n");
+					return 1;
+				}
 			} else if (!strcmp(argv[ai], "--pp-deblock")) {
 				g_pp_deblock = 1;
 			} else if (!strcmp(argv[ai], "--warm")) {
@@ -3134,6 +3340,13 @@ int main(int argc, char **argv)
 		load_codec_config();
 	if (!recode_from_arg)
 		g_recode = cfg_get_int("camera_h264_recode", 1, 0, 2);
+	if (!zoom_from_arg) {
+		char zoom[64];
+
+		if (cfg_get_str("camera_zoom", zoom, sizeof(zoom)) &&
+		    parse_zoom(zoom) < 0)
+			printf("ignoring camera_zoom '%s'\n", zoom);
+	}
 	if (!g_pp_deblock)
 		g_pp_deblock = cfg_get_int("camera_pp_deblock", 0, 0, 1);
 	if (dec_iram_arg < 0)
@@ -3284,6 +3497,22 @@ int main(int argc, char **argv)
 	prp_fd = open("/dev/mxc_vpu", O_RDWR);
 	apply_pp_csc_config(prp_fd);
 	g_reload_csc = 0;
+	if (g_zoom > 0) {
+		const char *why = NULL;
+
+		if (g_codec != STD_AVC)
+			why = "only works with H.264";
+		else if (!g_recode)
+			why = "needs --recode auto or on";
+		else if (g_rot)
+			why = "doesn't work with --rotate";
+		else if (!g_cpu_render && !pp_has_part(prp_fd))
+			why = "needs a newer mxc_vpu.ko";
+		if (why) {
+			printf("zoom %s; showing the whole picture\n", why);
+			g_zoom = 0;
+		}
+	}
 	if (rtsp_source_url)
 		printf("vpu_stream ready; codec=%s mode=%s dec_iram=%s rtsp source\n",
 		       g_codec_name, output_mode_name(),
@@ -3422,7 +3651,7 @@ int main(int argc, char **argv)
 		if (g_codec == STD_AVC && g_recode && !g_rot) {
 			static struct rtp_pipe pipe_arg;
 			static struct recode_out ro;
-			int recode = g_recode == 2, sv[2];
+			int recode = g_recode == 2 || g_zoom > 0, sv[2];
 			pthread_t tid;
 
 			g_pre_len = g_pre_pos = 0;

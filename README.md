@@ -73,6 +73,8 @@ hardware. See [Display / rendering paths](#display--rendering-paths).
   frame N while the VPU decodes N+1). Runtime-tunable hardware CSC via
   `VPU_IOC_PP_SET_CSC`/`_GET_CSC` (luma/saturation/RGB gains read from
   `toonui.cfg`, reloadable with `kill -HUP` — no UI restart).
+- `VPU_IOC_PP_CONVERT_PART`: the same for a part of a picture, with its own
+  chroma addresses; `vpu_stream --zoom` needs it.
 - Kernel-side **eMMA PrP YUV→RGB565 + resize** ioctl (`VPU_IOC_PRP_CONVERT`),
   the original path, now **opt-in** via the `allow_prp=1` module param (off by
   default): PrP can't share the AHB bus with VPU decode, so it's kept only as
@@ -244,6 +246,26 @@ Measured on a Toon, 1280×720 Main profile at 15 fps, full screen:
 | Test clip: still scene, one moving part | 0.86 Mbit/s | 15 fps | 45% |
 
 With `--warm`, the test clip took 3% while hidden.
+
+**Zoom.** `--zoom N[,X,Y]` shows a part of the picture, enlarged N times (1 to
+4). X,Y is the centre of that part in percent of the picture, 50,50 by default.
+For example, to fill the screen with a part a little right of the middle, without
+most of the dark edges of a doorbell's fisheye lens:
+
+```sh
+vpu_stream --codec h264 --overlay --rect 0 0 800 480 --zoom 1.5,62,45 --rtsp rtsp://user:pass@camera/stream
+```
+
+Or set `camera_zoom=1.5,62,45` in `toonui.cfg`. `--zoom 1` only cuts off what
+doesn't fit the shape of the screen, instead of stretching the picture. The size
+and place can differ a little from what you ask, to what the PP can scale; the
+log says which part is shown. With the Ring doorbell by day, the CPU load was
+61–71% at zoom 1 to 3, still at about 15 fps. H.264 only, and not together with
+`--rotate`.
+
+Zoom needs an `mxc_vpu.ko` built from this source: **the one in `prebuilt/`
+doesn't have it yet**. With an older module `vpu_stream` says so and shows the
+whole picture.
 
 Set the camera to:
 
